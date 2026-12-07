@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in LyricFloat is broken or behaves oddly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Wrong or missing lyrics for one song usually come from [LRCLIB](https://lrclib.net), which anyone can correct. Please check the song there first.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected and what you saw instead. A screenshot or short recording helps a lot.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LyricFloat version
+      description: The grey line above Quit in the right-click menu.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "15.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: mac
+    attributes:
+      label: Mac
+      options:
+        - Apple silicon
+        - Intel
+    validations:
+      required: true
+  - type: input
+    id: song
+    attributes:
+      label: Song
+      description: Title and artist, if the problem is with one track's lyrics or timing.
+  - type: textarea
+    id: log
+    attributes:
+      label: Diagnostics log
+      description: |
+        Optional. The last lines of `~/Library/Logs/LyricFloat.log` from around the time it happened. The log records playback and window state and which apps were in front, so read it before pasting.
+      render: text

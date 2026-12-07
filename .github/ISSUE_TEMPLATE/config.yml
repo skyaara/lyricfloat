@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Wrong or missing lyrics for a song
+    url: https://lrclib.net
+    about: Lyrics come from LRCLIB, which anyone can correct. Fixes there reach LyricFloat on their own.
+  - name: Security problem
+    url: https://github.com/skyaara/lyricfloat/security/advisories/new
+    about: Please report security problems privately, not in a public issue.
