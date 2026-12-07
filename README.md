@@ -32,10 +32,14 @@ LyricFloat has no Dock icon. Its settings are in the menu-bar icon and on right-
 
 - **Spotify**: reads the current track and position, and sends play, pause and skip, through
   Apple Events. No Spotify account, login or API key is involved.
-- **Network**: the only requests are to `lrclib.net`, with the track's title, artist, album and
-  length, to find its lyrics. Results are cached in `~/Library/Caches/LyricFloat`.
+- **Network**: two kinds of request, and nothing else. To `lrclib.net`, with the track's title,
+  artist, album and length, to find its lyrics; and to the address Spotify gives for the track's
+  cover image, for the window's colours. There are no analytics and no update checks.
 - **Audio**: with beat bars on, Spotify's audio is tapped and analysed on the Mac. It is never
   recorded or sent anywhere.
+- **Files**: lyrics are cached in `~/Library/Caches/LyricFloat`. A diagnostics log at
+  `~/Library/Logs/LyricFloat.log` (playback and window state, and which app is in front, to
+  chase down glitches) stays on the Mac and is capped at about 2 MB.
 
 ## Build from source
 
@@ -89,7 +93,10 @@ It needs these repository secrets:
 | `NOTARY_TEAM_ID` | The account's ten-character Team ID |
 | `NOTARY_PASSWORD` | An app-specific password for that Apple ID, from account.apple.com |
 
-`./release.sh` does the same on your own Mac, using the certificate in your keychain.
+Running the workflow by hand from the Actions tab is a trial: it signs and notarizes the current
+commit and attaches the files to the run without publishing anything, which is the way to check
+the secrets work. `./release.sh` does the same on your own Mac, using the certificate in your
+keychain.
 
 ## Demo mode
 

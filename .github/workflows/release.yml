@@ -2,9 +2,14 @@ name: Release
 
 # Pushing a version tag builds, signs, notarizes and publishes that version.
 # The tag must match Info.plist: LFReleaseName "1.0 RC5" is tag v1.0-rc5.
+#
+# Running it by hand (Actions > Release > Run workflow) is a trial: the same build, signing and
+# notarization, with the files attached to the run instead of published as a release. Use it to
+# check the signing secrets work.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -22,7 +27,7 @@ jobs:
         run: |
           name=$(/usr/libexec/PlistBuddy -c "Print :LFReleaseName" Info.plist)
           want="v$(echo "$name" | tr 'A-Z ' 'a-z-')"
-          if [ "$GITHUB_REF_NAME" != "$want" ]; then
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "$want" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match LFReleaseName \"$name\" in Info.plist (expected $want)"
             exit 1
           fi
@@ -72,7 +77,16 @@ jobs:
           NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
         run: ./release.sh
 
+      - name: Attach the trial build to this run
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: LyricFloat-${{ steps.version.outputs.file }}-trial
+          path: dist/
+          retention-days: 3
+
       - name: Publish the GitHub release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ steps.version.outputs.name }}
