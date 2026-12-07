@@ -21,11 +21,14 @@
 
 </div>
 
-| Over every app, full screen included | Your size, your look |
-|:---:|:---:|
-| <img src=".github/media/apps.gif" width="420" alt="LyricFloat staying on top while the Mac switches from a browser to a full-screen game"> | <img src=".github/media/settings.gif" width="420" alt="Right-clicking LyricFloat to switch to frosted glass and change the text size"> |
-| Drag it anywhere. It stays put across full-screen Spaces, games and video. | A one-line strip, a bar or a card of lyrics, in the album's colours or frosted glass. |
+<p align="center">
+<img src=".github/media/apps.gif" width="49%" alt="LyricFloat staying on top while the Mac switches from a browser to a full-screen game">
+<img src=".github/media/settings.gif" width="49%" alt="Right-clicking LyricFloat to switch to frosted glass and change the text size">
+</p>
 
+- **Over every app.** Drag it anywhere. It stays put across full-screen Spaces, games and video.
+- **Your size, your look.** A one-line strip, a bar or a card of lyrics, in the album's colours
+  or frosted glass.
 - **Word by word.** A karaoke sweep when the lyrics have word timing, line by line otherwise.
 - **Beat bars** during instrumental parts, driven by Spotify's own audio.
 - **Controls in the window.** Play, pause and skip. ⌥⌘L hides and shows it.
