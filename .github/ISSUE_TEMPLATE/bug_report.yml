@@ -18,7 +18,7 @@ body:
     attributes:
       label: LyricFloat version
       description: The grey line above Quit in the right-click menu.
-      placeholder: "1.0.0"
+      placeholder: "1.0.1"
     validations:
       required: true
   - type: input
