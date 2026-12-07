@@ -15,6 +15,7 @@
 
 **[Download for macOS](https://github.com/skyaara/lyricfloat/releases/latest/download/LyricFloat.dmg)** ·
 [Website and playable demo](https://lyricfloat.aakashreddy.com) ·
+[What's new](CHANGELOG.md) ·
 [Report a bug](https://github.com/skyaara/lyricfloat/issues/new/choose)
 
 <img src=".github/media/hero.gif" width="800" alt="The LyricFloat window: each word of the line lights up as it is sung">
@@ -30,7 +31,7 @@
 - **Your size, your look.** A one-line strip, a bar or a card of lyrics, in the album's colours
   or frosted glass. The text grows to fill the window, and long lines wrap.
 - **Word by word.** A karaoke sweep when the lyrics have word timing, line by line otherwise.
-- **Beat bars** during instrumental parts, driven by Spotify's own audio.
+- **Beat bars** in the intro and instrumental breaks, kicking with Spotify's own audio.
 - **Controls in the window.** Play, pause and skip. ⌥⌘L hides and shows it.
 - **Out of the way.** Click-through mode, a sync offset and open at login, all on right-click.
 - **Small and native.** One Swift app, universal, no dependencies, about 2 MB to download.

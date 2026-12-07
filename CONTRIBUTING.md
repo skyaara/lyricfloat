@@ -96,6 +96,7 @@ Releases are built by [`.github/workflows/release.yml`](.github/workflows/releas
 version tag is pushed.
 
 1. Set `CFBundleShortVersionString`, `CFBundleVersion` and `LFReleaseName` in `Info.plist`.
+   Add the release to [`CHANGELOG.md`](CHANGELOG.md).
 2. Tag the commit with the release name in lower case, spaces as dashes, and push the tag:
    `LFReleaseName` "1.1 RC1" is tag `v1.1-rc1`.
 
