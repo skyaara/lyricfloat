@@ -1,5 +1,14 @@
 # LyricFloat
 
+[![CI](https://github.com/skyaara/lyricfloat/actions/workflows/ci.yml/badge.svg)](https://github.com/skyaara/lyricfloat/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/skyaara/lyricfloat)](https://github.com/skyaara/lyricfloat/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/skyaara/lyricfloat/total)](https://github.com/skyaara/lyricfloat/releases)
+[![macOS 15+](https://img.shields.io/badge/macOS-15%2B-black)](#install)
+[![MIT licence](https://img.shields.io/github/license/skyaara/lyricfloat)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/skyaara/lyricfloat?style=social)](https://github.com/skyaara/lyricfloat/stargazers)
+
+[![The LyricFloat window showing a lyric line, sung words lit](.github/hero.jpg)](https://lyricfloat.aakashreddy.com)
+
 Synced lyrics for whatever Spotify is playing, word by word, in a small Mac window that floats
 over everything, including full-screen apps, games and video.
 
