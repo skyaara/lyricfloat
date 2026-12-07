@@ -28,7 +28,7 @@
 
 - **Over every app.** Drag it anywhere. It stays put across full-screen Spaces, games and video.
 - **Your size, your look.** A one-line strip, a bar or a card of lyrics, in the album's colours
-  or frosted glass.
+  or frosted glass. The text grows to fill the window, and long lines wrap.
 - **Word by word.** A karaoke sweep when the lyrics have word timing, line by line otherwise.
 - **Beat bars** during instrumental parts, driven by Spotify's own audio.
 - **Controls in the window.** Play, pause and skip. ⌥⌘L hides and shows it.

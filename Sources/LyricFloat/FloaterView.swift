@@ -125,80 +125,106 @@ extension EnvironmentValues {
 struct FloaterView: View {
     @ObservedObject var model: PlayerModel
 
-    /// Text scale. Fixed sizes are used as-is. "Scale with Window" makes the text as large as the
-    /// window can hold for the current song: its longest line has to fit the width, on one row
-    /// or wrapped onto up to three where the height has room for them (one consistent size per
-    /// song, so lines are never individually squeezed). The card keeps its own proportional scale.
-    @MainActor
-    static func textScale(model: PlayerModel, layout: FloaterLayout, size: CGSize) -> CGFloat {
-        textFit(model: model, layout: layout, size: size).scale
-    }
-
-    /// The text scale, and the rows the sung line may wrap onto at it (only the bar wraps).
+    /// The text scale, and the rows the bar's sung line may wrap onto at it. Fixed sizes are used
+    /// as-is. "Scale with Window" makes the text as large as the window can hold for the current
+    /// song: every line has to fit the width, on one row or wrapped onto up to three where the
+    /// height has room (one size per song, so lines are never individually squeezed). The card
+    /// keeps its own proportional scale, and only the bar wraps.
     @MainActor
     static func textFit(model: PlayerModel, layout: FloaterLayout, size: CGSize) -> (scale: CGFloat, rows: Int) {
         if layout == .card { return (model.textSize.fixedScale ?? layout.scale(size), 1) }
         let base = Metrics(layout, size, 1, fixedText: true)
-        // A fixed size wraps a long line wherever the height has the rows for it.
         if let fixed = model.textSize.fixedScale {
             return (fixed, layout == .bar ? lineRows(room: base.room, scale: fixed) : 1)
         }
         let textWidth = barTextWidth(layout: layout, size: size, metrics: base)
-        var widest: CGFloat = 420                                   // messages / no-lyrics songs
-        var wraps = false
-        if case .synced(let lines, _) = model.lyrics, let id = model.track?.id {
-            widest = LineMeasure.widest(lines, song: id, size: 24)   // at scale 1
-            wraps = true
+        guard case .synced(let lines, _) = model.lyrics, let id = model.track?.id else {
+            // Messages and songs without lyrics: one row, as large as it fits.
+            if layout == .compact { return (compactFit(textWidth: textWidth, room: base.room, widest: 420), 1) }
+            return (barFit(textWidth: textWidth, room: base.room, widest: 420, maxRows: 1).scale, 1)
         }
-        if layout == .compact { return (min(2.6, max(0.6, min(textWidth / max(widest, 1), base.room / 30))), 1) }
-        let fit = barFit(textWidth: textWidth, room: base.room, widest: widest, maxRows: wraps ? maxLineRows : 1)
-        // A bar sized for one row keeps to one row (a rare longer line slides). Otherwise a line
-        // that wraps unevenly may take one row more than planned, if the height has it.
-        return (fit.scale, fit.rows == 1 ? 1 : min(lineRows(room: base.room, scale: fit.scale), fit.rows + 1))
+        if layout == .compact {
+            return (compactFit(textWidth: textWidth, room: base.room, widest: LineMeasure.widest(lines, song: id, size: 24)), 1)
+        }
+        return SongFit.fit(lines, song: id, textWidth: textWidth, room: base.room)
+    }
+
+    nonisolated static func compactFit(textWidth: CGFloat, room: CGFloat, widest: CGFloat) -> CGFloat {
+        min(maxScale, max(minScale, min(textWidth / max(widest, 1), room / 30)))
     }
 
     /// Width the bar's text has: the window less the cover and the insets.
     static func barTextWidth(layout: FloaterLayout, size: CGSize, metrics m: Metrics) -> CGFloat {
-        let showThumb = layout != .compact || size.width >= 340
-        return max(40, size.width - (showThumb ? m.p + m.thumb + m.gap : m.textInset) - m.textInset)
+        max(40, size.width - (showsCover(size) ? m.p + m.thumb + m.gap : m.textInset) - m.textInset)
     }
 
+    /// The strip and the bar show the cover only when the window is wide enough that it doesn't
+    /// crowd out the lyrics.
+    static func showsCover(_ size: CGSize) -> Bool { size.width >= 340 }
+
     /// Most rows the sung line wraps onto in the bar.
-    static let maxLineRows = 3
+    nonisolated static let maxLineRows = 3
+    /// Text scale limits: below the smallest, a line too long to fit slides instead.
+    nonisolated static let minScale: CGFloat = 0.6
+    nonisolated static let maxScale: CGFloat = 2.6
     /// Heights in the bar at scale 1: one row of the sung line, the space around its rows, and
     /// the next line under them with its gap.
-    static let rowHeight = 24 * SweepLineView.rowHeight
-    static let rowPad = 24 * SweepLineView.rowPad
-    static let nextHeight: CGFloat = 21.6
+    nonisolated static let rowHeight = 24 * SweepLineView.rowHeight
+    nonisolated static let rowPad = 24 * SweepLineView.rowPad
+    nonisolated static let nextHeight: CGFloat = 21.6
 
-    /// The largest text scale a bar can hold, and the rows the longest line then takes: its
-    /// width has to fit on `rows` rows, and the rows plus the next line have to fit the height.
+    /// The largest text scale a bar can hold for a line `widest` wide, estimated, and the rows
+    /// it takes: its width has to fit on that many rows (a tenth spare, since rows break between
+    /// words), and the rows plus the next line have to fit the height. Takes whichever row count
+    /// gives the largest text, so the text only grows as the window grows.
     nonisolated static func barFit(textWidth: CGFloat, room: CGFloat, widest: CGFloat, maxRows: Int) -> (scale: CGFloat, rows: Int) {
         var best: (scale: CGFloat, rows: Int) = (0, 1)
         for n in 1...max(1, maxRows) {
-            // Wrapped rows are never perfectly even, so a tenth of the width is kept spare.
             let byWidth = textWidth * (n == 1 ? 1 : CGFloat(n) * 0.9) / max(widest, 1)
             let byHeight = room / (rowHeight * CGFloat(n) + rowPad + nextHeight)
-            // Text never goes below 0.6 (a line too long for that slides instead).
-            let scale = min(2.6, max(0.6, min(byWidth, byHeight)))
-            // Another row has to earn its place with clearly larger text.
-            if n == 1 || scale > best.scale * 1.2 { best = (scale, n) }
-        }
-        // Already at the smallest text and the longest line still doesn't fit (a narrow window):
-        // wrap it rather than slide it, if the rows leave the height uncrowded.
-        if best.rows == 1, best.scale * widest > textWidth {
-            for n in stride(from: maxRows, to: 1, by: -1)
-            where best.scale * (rowHeight * CGFloat(n) + rowPad + nextHeight) <= room * 0.75 {
-                best.rows = n
-                break
-            }
+            if n > 1, byHeight < minScale { break }          // no room for this many rows
+            let scale = min(maxScale, max(minScale, min(byWidth, byHeight)))
+            if scale > best.scale { best = (scale, n) }
         }
         return best
     }
 
+    /// The largest text scale at which every line of a song fits a bar, checked against its real
+    /// line breaks: on one row, or wrapped between words onto the rows the height has room for.
+    /// `lines` are the song's lines with their widths at scale 1, widest first. Returns the scale
+    /// and the rows a line may take at it.
+    nonisolated static func songFit(_ lines: [(text: String, width: CGFloat)], textWidth: CGFloat,
+                                    room: CGFloat) -> (scale: CGFloat, rows: Int) {
+        let widest = (lines.first?.width ?? 0) + 8
+        let estimate = barFit(textWidth: textWidth, room: room, widest: widest, maxRows: maxLineRows).scale
+        func fits(_ s: CGFloat) -> Bool {
+            let rows = lineRows(room: room, scale: s)
+            for line in lines {
+                if line.width * s <= textWidth { return true }   // this and every shorter line fit one row
+                let string = SweepLineView.attributed(line.text, fontSize: 24 * s, tracking: -0.2 * s)
+                if SweepLineView.greedyRows(string, width: textWidth, limit: rows) > rows { return false }
+            }
+            return true
+        }
+        var scale = estimate
+        if !fits(scale) {
+            // Smaller text only ever fits more easily, so search down for the largest that fits.
+            // If even the smallest doesn't, the lines that can't wrap slide.
+            var low = minScale, high = estimate
+            if fits(low) {
+                for _ in 0..<8 {
+                    let mid = (low + high) / 2
+                    if fits(mid) { low = mid } else { high = mid }
+                }
+            }
+            scale = low
+        }
+        return (scale, lineRows(room: room, scale: scale))
+    }
+
     /// Rows the sung line may take at a text scale, by what the height holds above the next line.
     nonisolated static func lineRows(room: CGFloat, scale: CGFloat) -> Int {
-        max(1, min(maxLineRows, Int((room / max(scale, 0.01) - rowPad - nextHeight) / rowHeight + 0.02)))
+        max(1, min(maxLineRows, Int((room / max(scale, 0.01) - rowPad - nextHeight) / rowHeight + 1e-6)))
     }
 
     /// Shortest time between lyric redraws. Redrawing at a 120 or 144 Hz display's full rate
@@ -302,6 +328,28 @@ private enum FloaterContent {
     }
 }
 
+/// The bar's text size for a song, found once per song and window size (see `songFit`).
+@MainActor
+enum SongFit {
+    private static var cache: [String: (scale: CGFloat, rows: Int)] = [:]
+    private static var widths: (song: String, lines: [(text: String, width: CGFloat)])?
+
+    static func fit(_ lines: [LyricLine], song: String, textWidth: CGFloat, room: CGFloat) -> (scale: CGFloat, rows: Int) {
+        let w = textWidth.rounded(.down), r = room.rounded(.down)
+        let key = "\(song)|\(w)|\(r)"
+        if let hit = cache[key] { return hit }
+        if widths?.song != song {
+            let texts = Set(lines.map(\.text).filter { !$0.isEmpty })
+            let measured = texts.map { ($0, SweepLineView.attributed($0, fontSize: 24, tracking: -0.2).size().width) }
+            widths = (song, measured.sorted { $0.1 > $1.1 }.map { (text: $0.0, width: $0.1) })
+        }
+        let fit = FloaterView.songFit(widths?.lines ?? [], textWidth: w, room: r)
+        if cache.count > 256 { cache.removeAll() }
+        cache[key] = fit
+        return fit
+    }
+}
+
 /// Width of a song's longest lyric line at a given size, measured once per song and size.
 /// Used as the content width so a wide window centres the song's real text, and the block
 /// stays the same width for the whole song (the cover doesn't shift as lines change).
@@ -360,7 +408,7 @@ private struct BarLayout: View {
     }
 
     var body: some View {
-        let showThumb = !compact || size.width >= 340
+        let showThumb = FloaterView.showsCover(size)
         let column = min(textColumnWidth, FloaterView.barTextWidth(layout: compact ? .compact : .bar, size: size, metrics: m))
         HStack(spacing: m.gap) {
             if showThumb {
@@ -426,7 +474,7 @@ private struct BarLyrics: View {
                     // Instrumental break: the bars take over the whole text area.
                     BeatBars(levels: levels, barWidth: max(2, 2.5 * s), spacing: max(2.5, 3.5 * s))
                         .frame(maxWidth: .infinity)
-                        .frame(height: m.thumb)
+                        .frame(height: m.room)
                         .mask(LinearGradient(stops: [.init(color: .black, location: 0),
                                                      .init(color: .black, location: 0.82),
                                                      .init(color: .clear, location: 1)],

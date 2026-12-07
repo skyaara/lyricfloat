@@ -521,35 +521,110 @@ actor Gate {
         }
     }
 
-    /// "Scale with Window": the text is as large as the bar can hold for the song's longest line.
+    /// "Scale with Window", estimated from the song's longest line.
     @Test func barTextFillsTheWindow() {
         // A line that fits on one row at full height: the height sets the size, one row.
         let short = FloaterView.barFit(textWidth: 500, room: 54, widest: 300, maxRows: 3)
         #expect(short.rows == 1 && abs(short.scale - 1) < 0.01)
-        // A long line in a low bar has no room to wrap.
+        // A long line in a low bar: two rows of small text rather than one sliding row.
         let low = FloaterView.barFit(textWidth: 400, room: 54, widest: 800, maxRows: 3)
-        #expect(low.rows == 1 && low.scale == 0.6)
+        #expect(low.rows == 2 && low.scale > 0.6 && low.scale < 0.7)
         // The same line in a tall bar wraps, and the text is much larger for it.
         let tall = FloaterView.barFit(textWidth: 400, room: 160, widest: 800, maxRows: 3)
-        #expect(tall.rows > 1 && tall.scale > 1.2)
-        // Whatever is chosen fits: the rows hold the line and the height holds the rows.
-        for (w, room, widest) in [(279.0, 76.0, 700.0), (515, 159, 840), (900, 300, 500), (120, 400, 900)] {
-            let fit = FloaterView.barFit(textWidth: w, room: room, widest: widest, maxRows: 3)
-            let n = CGFloat(fit.rows)
-            if fit.scale > 0.6 {
-                #expect(fit.scale * widest <= w * n + 0.01, "\(w) \(room) \(widest)")
-                #expect(fit.scale * (FloaterView.rowHeight * n + FloaterView.rowPad + FloaterView.nextHeight) <= room + 0.01)
-                #expect(FloaterView.lineRows(room: room, scale: fit.scale) >= fit.rows)
-            }
-        }
-        // A narrow, tall window: the text is already at its smallest, so the line wraps rather than slides.
-        let narrow = FloaterView.barFit(textWidth: 122, room: 124, widest: 600, maxRows: 3)
-        #expect(narrow.scale == 0.6 && narrow.rows == 3)
-        // Wrapping is off (messages, one-line layouts): one row whatever the height.
+        #expect(tall.rows == 3 && tall.scale > 1.2)
+        // Wrapping is off (messages): one row whatever the height.
         #expect(FloaterView.barFit(textWidth: 400, room: 300, widest: 800, maxRows: 1).rows == 1)
-        // The default bar has room for one row only.
+        // The default bar has room for one row only; a tall one for three.
         #expect(FloaterView.lineRows(room: 54, scale: 1) == 1)
         #expect(FloaterView.lineRows(room: 160, scale: 1) == 3)
+        // Whatever rows are picked, the height holds them at the size picked.
+        for room in stride(from: 40.0, through: 700, by: 13) {
+            for scale in stride(from: 0.6, through: 2.6, by: 0.1) {
+                let n = CGFloat(FloaterView.lineRows(room: room, scale: scale))
+                if n > 1 {
+                    #expect(scale * (FloaterView.rowHeight * n + FloaterView.rowPad + FloaterView.nextHeight) <= room + 0.001)
+                }
+            }
+        }
+    }
+
+    /// Making the window wider or taller never makes the text smaller.
+    @Test func textOnlyGrowsWithTheWindow() {
+        for widest in [300.0, 500, 840, 1200] {
+            for room in [54.0, 100, 160, 300, 700] {
+                var last: CGFloat = 0
+                for w in stride(from: 120.0, through: 1900, by: 7) {
+                    let s = FloaterView.barFit(textWidth: w, room: room, widest: widest, maxRows: 3).scale
+                    #expect(s >= last - 0.0001, "widest \(widest) room \(room) width \(w)")
+                    last = s
+                }
+            }
+            for w in [200.0, 500, 900, 1500] {
+                var last: CGFloat = 0
+                for room in stride(from: 30.0, through: 1300, by: 9) {
+                    let s = FloaterView.barFit(textWidth: w, room: room, widest: widest, maxRows: 3).scale
+                    #expect(s >= last - 0.0001, "widest \(widest) width \(w) room \(room)")
+                    last = s
+                }
+            }
+        }
+    }
+
+    static let songLines = [
+        "Short one",
+        "A middling line of lyrics like most songs have",
+        "This is a much longer line of words that keeps on going well past the edge of a narrow window",
+        "Incomprehensibilities notwithstanding, extraordinarily uncharacteristically unforgettable",
+        "WWWWWW MMMMMM WWWWWW MMMMMM WWWWWW then a tail of thin little words like this one",
+        "Oh, oh, oh",
+    ]
+    static func measured(_ lines: [String]) -> [(text: String, width: CGFloat)] {
+        lines.map { (text: $0, width: SweepLineView.attributed($0, fontSize: 24, tracking: -0.2).size().width) }
+            .sorted { $0.width > $1.width }
+    }
+
+    /// At the size picked for a song, every line fits the bar: on one row, or wrapped between
+    /// words onto no more rows than the height holds. None is left to slide, unless the text
+    /// is already at its smallest. This is what the window draws, so it is checked for real.
+    @MainActor @Test func everyLineOfASongFits() {
+        let lines = Self.measured(Self.songLines)
+        for (w, room) in [(279.0, 76.0), (515, 159), (720, 404), (122, 124), (900, 300), (400, 54), (495, 54),
+                          (1400, 700), (260, 300), (600, 140)] {
+            let fit = FloaterView.songFit(lines, textWidth: w, room: room)
+            #expect(fit.scale >= FloaterView.minScale && fit.scale <= FloaterView.maxScale)
+            #expect(fit.rows == FloaterView.lineRows(room: room, scale: fit.scale))
+            guard fit.scale > FloaterView.minScale + 0.001 else { continue }
+            for line in lines {
+                let string = SweepLineView.attributed(line.text, fontSize: 24 * fit.scale, tracking: -0.2 * fit.scale)
+                let oneRow = string.size().width <= w
+                let rows = SweepLineView.wrap(string, width: w, maxRows: fit.rows)
+                #expect(oneRow || rows != nil, "\(w)x\(room) at \(fit.scale): \(line.text)")
+                // What the window sizes its frame by agrees with what it draws.
+                let count = SweepLineView.rowCount(text: line.text, fontSize: 24 * fit.scale, tracking: -0.2 * fit.scale,
+                                                   width: w, maxRows: fit.rows)
+                #expect(count == (rows?.count ?? 1))
+            }
+        }
+        // A wider window never gets smaller text for the same song.
+        for room in [76.0, 159, 404] {
+            var last: CGFloat = 0
+            for w in stride(from: 150.0, through: 1500, by: 37) {
+                let s = FloaterView.songFit(lines, textWidth: w, room: room).scale
+                #expect(s >= last * 0.99, "room \(room) width \(w)")
+                last = max(last, s)
+            }
+        }
+        // A line of a few very long words can't wrap as evenly as the estimate assumes: the size
+        // comes down until it really fits, instead of the line sliding at a size it can't wrap at.
+        let words = Self.measured(["Supercalifragilistic expialidociousness antidisestablishmentarianism", "Yes"])
+        let estimate = FloaterView.barFit(textWidth: 720, room: 404, widest: words[0].width + 8, maxRows: 3)
+        let real = FloaterView.songFit(words, textWidth: 720, room: 404)
+        #expect(real.scale < estimate.scale - 0.05 && real.scale > FloaterView.minScale)
+        let string = SweepLineView.attributed(words[0].text, fontSize: 24 * real.scale, tracking: -0.2 * real.scale)
+        #expect(SweepLineView.wrap(string, width: 720, maxRows: real.rows) != nil)
+        // A song with nothing to wrap: the height or the width sets one row's size.
+        let tiny = FloaterView.songFit(Self.measured(["Oh, oh, oh", "Short one"]), textWidth: 600, room: 54)
+        #expect(abs(tiny.scale - 1) < 0.01 && tiny.rows == 1)
     }
 
     @MainActor @Test func longLinesWrapEvenly() {
@@ -572,12 +647,16 @@ actor Gate {
         #expect(V.rowCount(text: text, fontSize: 24, tracking: -0.2, width: whole * 0.7, maxRows: 3) == 2)
         #expect(V.rowCount(text: text, fontSize: 24, tracking: -0.2, width: whole * 0.7, maxRows: 1) == 1)
 
-        // Rows fill one after another as the line is sung.
-        #expect(V.rowFill(progress: 0, lineWidth: 400, rowStart: 0, rowSpan: 200) == 0)
-        #expect(V.rowFill(progress: 0.25, lineWidth: 400, rowStart: 0, rowSpan: 200) == 0.5)
-        #expect(V.rowFill(progress: 0.5, lineWidth: 400, rowStart: 205, rowSpan: 195) == 0)
-        #expect(V.rowFill(progress: 0.75, lineWidth: 400, rowStart: 0, rowSpan: 200) == 1)
-        #expect(V.rowFill(progress: 1, lineWidth: 400, rowStart: 205, rowSpan: 195) == 1)
+        // Rows fill one after another as the line is sung, by characters as the progress counts
+        // them: row 1 holds characters 0..<20 (plus a space), row 2 holds 21..<40.
+        #expect(V.rowFill(progress: 0, total: 40, rowStart: 0, rowCount: 20) == 0)
+        #expect(V.rowFill(progress: 0.25, total: 40, rowStart: 0, rowCount: 20) == 0.5)
+        #expect(V.rowFill(progress: 0.5, total: 40, rowStart: 0, rowCount: 20) == 1)
+        #expect(V.rowFill(progress: 0.5, total: 40, rowStart: 21, rowCount: 19) == 0)
+        // The second row starts the moment the sung position passes its first character.
+        #expect(V.rowFill(progress: 22.0 / 40, total: 40, rowStart: 21, rowCount: 19) > 0)
+        #expect(V.rowFill(progress: 1, total: 40, rowStart: 21, rowCount: 19) == 1)
+        #expect(V.rowFill(progress: 1, total: 40, rowStart: 40, rowCount: 0) == 1)
     }
 
     @Test func textSizesAreOrdered() {

@@ -87,16 +87,19 @@ final class SweepLineView: NSView {
     static let step = 1.0 / 30
     static let maxSeconds = 60.0
     /// Height of one wrapped row, as a multiple of the font size.
-    static let rowHeight: CGFloat = 1.2
+    nonisolated static let rowHeight: CGFloat = 1.2
     /// Space above and below the rows together, as a multiple of the font size.
-    static let rowPad: CGFloat = 0.15
+    nonisolated static let rowPad: CGFloat = 0.15
+    /// Height each wrapped row is drawn in (more than the row spacing, so tall accents and emoji
+    /// aren't cut off), as a multiple of the font size.
+    nonisolated static let rowInk: CGFloat = 1.6
 
     /// One row of text with its own fill.
     private final class Row {
         let glyphs = GlyphLayer()
         let sweep = CAGradientLayer()
-        var start: CGFloat = 0      // where the row begins along the unwrapped line
-        var span: CGFloat = 0       // how much of the unwrapped line it holds
+        var charStart = 0           // characters of the line before this row
+        var charCount = 0           // characters in it, less any trailing space
         var width: CGFloat = 0      // width it is drawn at
 
         init() {
@@ -108,7 +111,7 @@ final class SweepLineView: NSView {
 
     private struct Layout: Equatable {
         var text: String
-        var fontSize, tracking, scale, width, height, wrapWidth: CGFloat
+        var fontSize, tracking, scale, height, wrapWidth: CGFloat
         var maxRows: Int
     }
 
@@ -121,6 +124,7 @@ final class SweepLineView: NSView {
     private weak var model: PlayerModel?
     private var laidOut: Layout?
     private var lineWidth: CGFloat = 0      // the whole line on one row
+    private var charTotal = 0               // characters in the line, as the progress counts them
     private var wrapped = false
     private var lastProgress = 0.0
 
@@ -179,34 +183,44 @@ final class SweepLineView: NSView {
     }
 
     /// Fill of one wrapped row once `p` of the whole line is sung: rows fill one after another.
-    static func rowFill(progress p: Double, lineWidth: CGFloat, rowStart: CGFloat, rowSpan: CGFloat) -> Double {
-        guard rowSpan > 0 else { return p >= 1 ? 1 : 0 }
-        return Double(min(1, max(0, (CGFloat(p) * lineWidth - rowStart) / rowSpan)))
+    /// The line's progress counts characters (see WordCurve), so a row starts filling when the
+    /// sung position reaches its first character, however wide the rows before it are.
+    static func rowFill(progress p: Double, total: Int, rowStart: Int, rowCount: Int) -> Double {
+        guard rowCount > 0 else { return p >= 1 ? 1 : 0 }
+        return min(1, max(0, (p * Double(total) - Double(rowStart)) / Double(rowCount)))
     }
 
-    static func attributed(_ text: String, fontSize: CGFloat, tracking: CGFloat) -> NSAttributedString {
+    nonisolated static func attributed(_ text: String, fontSize: CGFloat, tracking: CGFloat) -> NSAttributedString {
         let font = NSFont(name: Helvetica.medium.rawValue, size: fontSize) ?? .systemFont(ofSize: fontSize, weight: .medium)
         // `.tracking` is what SwiftUI's tracking() sets, so glyphs land where Text puts them.
         return NSAttributedString(string: text, attributes: [.font: font, .tracking: tracking, .foregroundColor: NSColor.white])
     }
 
+    /// First-fit line breaks at `width`, at most `limit + 1` rows (enough to tell it needs more).
+    nonisolated private static func breaks(_ setter: CTTypesetter, length: Int, width: CGFloat, limit: Int) -> [CFRange] {
+        var out: [CFRange] = []
+        var at = 0
+        while at < length, out.count <= limit {
+            let n = max(1, CTTypesetterSuggestLineBreak(setter, at, Double(width)))
+            out.append(CFRange(location: at, length: n))
+            at += n
+        }
+        return out
+    }
+
+    /// Rows a string takes when broken to `width` (more than `limit` means it needs more).
+    nonisolated static func greedyRows(_ string: NSAttributedString, width: CGFloat, limit: Int) -> Int {
+        guard string.length > 1, width > 0 else { return 1 }
+        return breaks(CTTypesetterCreateWithAttributedString(string), length: string.length, width: width, limit: limit).count
+    }
+
     /// Where to break a line that is too wide for `width`: at most `maxRows` rows, evened out so
     /// the last one isn't a single stranded word. nil when the line fits on one row, or would
     /// need more rows than allowed (it then stays on one row and slides).
-    static func wrap(_ string: NSAttributedString, width: CGFloat, maxRows: Int) -> [CFRange]? {
+    nonisolated static func wrap(_ string: NSAttributedString, width: CGFloat, maxRows: Int) -> [CFRange]? {
         let length = string.length
         guard maxRows > 1, width > 0, length > 1 else { return nil }
         let setter = CTTypesetterCreateWithAttributedString(string)
-        func rows(_ w: CGFloat) -> [CFRange] {
-            var out: [CFRange] = []
-            var at = 0
-            while at < length, out.count <= maxRows {
-                let n = max(1, CTTypesetterSuggestLineBreak(setter, at, Double(w)))
-                out.append(CFRange(location: at, length: n))
-                at += n
-            }
-            return out
-        }
         let text = string.string as NSString
         func breaksBetweenWords(_ rows: [CFRange]) -> Bool {
             rows.dropLast().allSatisfy { r in
@@ -214,14 +228,14 @@ final class SweepLineView: NSView {
                 return CharacterSet.whitespacesAndNewlines.contains(last) || last == "-"
             }
         }
-        let greedy = rows(width)
+        let greedy = breaks(setter, length: length, width: width, limit: maxRows)
         guard greedy.count > 1, greedy.count <= maxRows else { return nil }
         // The narrowest width that needs no more rows gives rows of about the same length.
         var best = greedy
         var low = width / CGFloat(greedy.count), high = width
         for _ in 0..<7 {
             let mid = (low + high) / 2
-            let r = rows(mid)
+            let r = breaks(setter, length: length, width: mid, limit: greedy.count)
             if r.count <= greedy.count, breaksBetweenWords(r) { best = r; high = mid } else { low = mid }
         }
         return best
@@ -265,7 +279,7 @@ final class SweepLineView: NSView {
     }
 
     private func fill(_ row: Row, _ p: Double) -> Double {
-        wrapped ? Self.rowFill(progress: p, lineWidth: lineWidth, rowStart: row.start, rowSpan: row.span) : p
+        wrapped ? Self.rowFill(progress: p, total: charTotal, rowStart: row.charStart, rowCount: row.charCount) : p
     }
     private func maskX(_ row: Row, _ p: Double) -> CGFloat {
         Self.maskCenter(progress: config.karaoke ? fill(row, p) : 1, textWidth: row.width, edge: config.edge)
@@ -286,6 +300,7 @@ final class SweepLineView: NSView {
         let whole = CTLineCreateWithAttributedString(string)
         var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
         lineWidth = CGFloat(CTLineGetTypographicBounds(whole, &ascent, &descent, &leading))
+        charTotal = config.text.count
 
         func draw(_ row: Row, _ line: CTLine, ascent: CGFloat, descent: CGFloat, size: CGSize) {
             row.glyphs.line = line
@@ -301,15 +316,19 @@ final class SweepLineView: NSView {
             setRowCount(ranges.count)
             let setter = CTTypesetterCreateWithAttributedString(string)
             let rowHeight = config.fontSize * Self.rowHeight
+            let inkHeight = config.fontSize * Self.rowInk
+            let text = config.text as NSString
             for (i, range) in ranges.enumerated() {
                 let row = rows[i]
                 let line = CTTypesetterCreateLine(setter, range)
                 var a: CGFloat = 0, d: CGFloat = 0, l: CGFloat = 0
                 let w = CGFloat(CTLineGetTypographicBounds(line, &a, &d, &l) - CTLineGetTrailingWhitespaceWidth(line))
-                row.start = CTLineGetOffsetForStringIndex(whole, range.location, nil)
-                row.span = w
+                // Ranges count UTF-16 units; the progress counts characters.
+                let rowText = text.substring(with: NSRange(location: range.location, length: range.length))
+                row.charStart = text.substring(to: range.location).count
+                row.charCount = rowText.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression).count
                 row.width = ceil(w) + 2
-                draw(row, line, ascent: a, descent: d, size: CGSize(width: row.width, height: rowHeight))
+                draw(row, line, ascent: a, descent: d, size: CGSize(width: row.width, height: inkHeight))
                 // Layer coordinates run upwards: the first row is the top one.
                 let y = wanted.height / 2 + (CGFloat(ranges.count - 1) / 2 - CGFloat(i)) * rowHeight
                 row.glyphs.position = CGPoint(x: row.width / 2, y: y)
@@ -318,8 +337,8 @@ final class SweepLineView: NSView {
             wrapped = false
             setRowCount(1)
             let row = rows[0]
-            row.start = 0
-            row.span = lineWidth
+            row.charStart = 0
+            row.charCount = charTotal
             row.width = ceil(lineWidth) + 2
             draw(row, whole, ascent: ascent, descent: descent, size: CGSize(width: row.width, height: wanted.height))
         }
@@ -335,9 +354,11 @@ final class SweepLineView: NSView {
 
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         let width = bounds.width, height = bounds.height
+        // Only a line that may wrap depends on the width; others aren't redrawn as the window resizes.
         let wanted = Layout(text: config.text, fontSize: config.fontSize, tracking: config.tracking, scale: scale,
-                            width: width, height: height,
-                            wrapWidth: config.wrapWidth > 0 ? config.wrapWidth : width, maxRows: config.maxRows)
+                            height: height,
+                            wrapWidth: config.maxRows > 1 ? (config.wrapWidth > 0 ? config.wrapWidth : width) : 0,
+                            maxRows: config.maxRows)
         if laidOut != wanted { layOut(wanted) }
 
         let natural = rows[0].width
