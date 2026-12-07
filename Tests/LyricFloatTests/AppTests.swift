@@ -492,8 +492,10 @@ actor Gate {
         (CGSize(width: 600, height: 112), .bar),
         (CGSize(width: 2000, height: 300), .bar),     // very wide stays a bar
         (CGSize(width: 420, height: 300), .card),
-        (CGSize(width: 600, height: 190), .card),
-        (CGSize(width: 600, height: 189), .bar),
+        (CGSize(width: 480, height: 190), .card),
+        (CGSize(width: 480, height: 189), .bar),
+        (CGSize(width: 600, height: 190), .bar),      // tall but wide: a bar whose line wraps
+        (CGSize(width: 600, height: 240), .card),
     ])
     func layoutForSize(size: CGSize, expected: FloaterLayout) {
         #expect(FloaterLayout(size) == expected)
@@ -517,6 +519,65 @@ actor Gate {
                 }
             }
         }
+    }
+
+    /// "Scale with Window": the text is as large as the bar can hold for the song's longest line.
+    @Test func barTextFillsTheWindow() {
+        // A line that fits on one row at full height: the height sets the size, one row.
+        let short = FloaterView.barFit(textWidth: 500, room: 54, widest: 300, maxRows: 3)
+        #expect(short.rows == 1 && abs(short.scale - 1) < 0.01)
+        // A long line in a low bar has no room to wrap.
+        let low = FloaterView.barFit(textWidth: 400, room: 54, widest: 800, maxRows: 3)
+        #expect(low.rows == 1 && low.scale == 0.6)
+        // The same line in a tall bar wraps, and the text is much larger for it.
+        let tall = FloaterView.barFit(textWidth: 400, room: 160, widest: 800, maxRows: 3)
+        #expect(tall.rows > 1 && tall.scale > 1.2)
+        // Whatever is chosen fits: the rows hold the line and the height holds the rows.
+        for (w, room, widest) in [(279.0, 76.0, 700.0), (515, 159, 840), (900, 300, 500), (120, 400, 900)] {
+            let fit = FloaterView.barFit(textWidth: w, room: room, widest: widest, maxRows: 3)
+            let n = CGFloat(fit.rows)
+            if fit.scale > 0.6 {
+                #expect(fit.scale * widest <= w * n + 0.01, "\(w) \(room) \(widest)")
+                #expect(fit.scale * (FloaterView.rowHeight * n + FloaterView.rowPad + FloaterView.nextHeight) <= room + 0.01)
+                #expect(FloaterView.lineRows(room: room, scale: fit.scale) >= fit.rows)
+            }
+        }
+        // A narrow, tall window: the text is already at its smallest, so the line wraps rather than slides.
+        let narrow = FloaterView.barFit(textWidth: 122, room: 124, widest: 600, maxRows: 3)
+        #expect(narrow.scale == 0.6 && narrow.rows == 3)
+        // Wrapping is off (messages, one-line layouts): one row whatever the height.
+        #expect(FloaterView.barFit(textWidth: 400, room: 300, widest: 800, maxRows: 1).rows == 1)
+        // The default bar has room for one row only.
+        #expect(FloaterView.lineRows(room: 54, scale: 1) == 1)
+        #expect(FloaterView.lineRows(room: 160, scale: 1) == 3)
+    }
+
+    @MainActor @Test func longLinesWrapEvenly() {
+        typealias V = SweepLineView
+        let text = "one two three four five six seven eight nine ten eleven twelve"
+        let string = V.attributed(text, fontSize: 24, tracking: -0.2)
+        let whole = string.size().width
+        // Fits: no wrapping. Not allowed to wrap: none either.
+        #expect(V.wrap(string, width: whole + 10, maxRows: 3) == nil)
+        #expect(V.wrap(string, width: whole * 0.6, maxRows: 1) == nil)
+        // Two rows, breaking between words, of about the same length, covering the whole line.
+        let rows = V.wrap(string, width: whole * 0.7, maxRows: 3)!
+        #expect(rows.count == 2)
+        #expect(rows[0].location == 0 && rows[0].length + rows[1].length == (text as NSString).length)
+        #expect(rows[1].location == rows[0].length)
+        #expect((text as NSString).substring(with: NSRange(location: rows[0].location, length: rows[0].length)).hasSuffix(" "))
+        #expect(abs(rows[0].length - rows[1].length) < 12)
+        // Needing more rows than allowed: it stays on one row (and slides).
+        #expect(V.wrap(string, width: whole * 0.2, maxRows: 3) == nil)
+        #expect(V.rowCount(text: text, fontSize: 24, tracking: -0.2, width: whole * 0.7, maxRows: 3) == 2)
+        #expect(V.rowCount(text: text, fontSize: 24, tracking: -0.2, width: whole * 0.7, maxRows: 1) == 1)
+
+        // Rows fill one after another as the line is sung.
+        #expect(V.rowFill(progress: 0, lineWidth: 400, rowStart: 0, rowSpan: 200) == 0)
+        #expect(V.rowFill(progress: 0.25, lineWidth: 400, rowStart: 0, rowSpan: 200) == 0.5)
+        #expect(V.rowFill(progress: 0.5, lineWidth: 400, rowStart: 205, rowSpan: 195) == 0)
+        #expect(V.rowFill(progress: 0.75, lineWidth: 400, rowStart: 0, rowSpan: 200) == 1)
+        #expect(V.rowFill(progress: 1, lineWidth: 400, rowStart: 205, rowSpan: 195) == 1)
     }
 
     @Test func textSizesAreOrdered() {

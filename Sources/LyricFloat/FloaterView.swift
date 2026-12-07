@@ -4,12 +4,14 @@ import SwiftUI
 
 /// The floater picks a layout from its window shape:
 /// compact (thin strip, one line) · bar (art + line + next) · card (tall, scrolling lyrics).
+/// A window that is tall but still much wider than tall stays a bar: there the sung line wraps
+/// onto more rows and grows, which uses the space better than a short list of small lines.
 enum FloaterLayout: Equatable {
     case compact, bar, card
 
     init(_ size: CGSize) {
         if size.height < 78 { self = .compact }
-        else if size.height >= 190 && size.width / size.height < 3.4 { self = .card }
+        else if size.height >= 190 && size.width / size.height < 2.6 { self = .card }
         else { self = .bar }
     }
 
@@ -33,6 +35,7 @@ struct Metrics {
     var gap: CGFloat         // space between art and text
     var control: CGFloat     // play/skip button diameter
     var textInset: CGFloat   // extra inset where text meets a fully rounded end
+    var room: CGFloat        // height the bar's text has
 
     init(_ layout: FloaterLayout, _ size: CGSize, _ s: CGFloat, fixedText: Bool = false) {
         let h = size.height
@@ -47,9 +50,10 @@ struct Metrics {
             textInset = max(p, (outer * 0.55).rounded())
         case .bar:
             if fixedText {
-                // Text is pinned, so let the artwork and insets follow the window height instead.
+                // Text is pinned, so let the artwork and insets follow the window height instead,
+                // but never let the cover take more than a third of a narrow window's width.
                 p = min(28, max(8, (h * 0.205).rounded()))
-                thumb = h - 2 * p
+                thumb = min(h - 2 * p, max(24, (size.width * 0.34).rounded()))
             } else {
                 thumb = min((66 * s).rounded(), h - 16)
                 p = max(8, ((h - thumb) / 2).rounded())
@@ -68,6 +72,7 @@ struct Metrics {
             control = 34 * s
             textInset = p
         }
+        room = layout == .card ? thumb : h - 2 * p
         // Narrow windows: shrink the buttons so transport + close never cover more than 80% of the
         // width (controlsWidth ≈ 4.43 × control + 4 + p).
         let fit = ((size.width * 0.8 - 4 - p) / 4.43).rounded(.down)
@@ -99,6 +104,7 @@ extension Font {
 
 private struct UIScaleKey: EnvironmentKey { static let defaultValue: CGFloat = 1 }
 private struct MetricsKey: EnvironmentKey { static let defaultValue = Metrics(.bar, FloaterView.baseSize, 1) }
+private struct LineRowsKey: EnvironmentKey { static let defaultValue = 1 }
 extension EnvironmentValues {
     var ui: CGFloat {
         get { self[UIScaleKey.self] }
@@ -108,31 +114,93 @@ extension EnvironmentValues {
         get { self[MetricsKey.self] }
         set { self[MetricsKey.self] = newValue }
     }
+    /// Rows the bar's sung line may wrap onto.
+    var lineRows: Int {
+        get { self[LineRowsKey.self] }
+        set { self[LineRowsKey.self] = newValue }
+    }
 
 }
 
 struct FloaterView: View {
     @ObservedObject var model: PlayerModel
 
-    /// Text scale. Fixed sizes are used as-is. "Scale with Window" makes the current song's longest
-    /// line fill the available width, limited by what the height can hold (one consistent size per
+    /// Text scale. Fixed sizes are used as-is. "Scale with Window" makes the text as large as the
+    /// window can hold for the current song: its longest line has to fit the width, on one row
+    /// or wrapped onto up to three where the height has room for them (one consistent size per
     /// song, so lines are never individually squeezed). The card keeps its own proportional scale.
     @MainActor
     static func textScale(model: PlayerModel, layout: FloaterLayout, size: CGSize) -> CGFloat {
-        if let fixed = model.textSize.fixedScale { return fixed }
-        if layout == .card { return layout.scale(size) }
+        textFit(model: model, layout: layout, size: size).scale
+    }
+
+    /// The text scale, and the rows the sung line may wrap onto at it (only the bar wraps).
+    @MainActor
+    static func textFit(model: PlayerModel, layout: FloaterLayout, size: CGSize) -> (scale: CGFloat, rows: Int) {
+        if layout == .card { return (model.textSize.fixedScale ?? layout.scale(size), 1) }
         let base = Metrics(layout, size, 1, fixedText: true)
-        let showThumb = layout != .compact || size.width >= 340
-        let textWidth = size.width - (showThumb ? base.p + base.thumb + base.gap : base.textInset) - base.textInset
+        // A fixed size wraps a long line wherever the height has the rows for it.
+        if let fixed = model.textSize.fixedScale {
+            return (fixed, layout == .bar ? lineRows(room: base.room, scale: fixed) : 1)
+        }
+        let textWidth = barTextWidth(layout: layout, size: size, metrics: base)
         var widest: CGFloat = 420                                   // messages / no-lyrics songs
+        var wraps = false
         if case .synced(let lines, _) = model.lyrics, let id = model.track?.id {
             widest = LineMeasure.widest(lines, song: id, size: 24)   // at scale 1
+            wraps = true
         }
-        let fitWidth = textWidth / max(widest, 1)
-        let room = size.height - 2 * base.p
-        let fitHeight = layout == .compact ? room / 30 : room / 54  // one line, or line + next line
-        return min(2.6, max(0.6, min(fitWidth, fitHeight)))
+        if layout == .compact { return (min(2.6, max(0.6, min(textWidth / max(widest, 1), base.room / 30))), 1) }
+        let fit = barFit(textWidth: textWidth, room: base.room, widest: widest, maxRows: wraps ? maxLineRows : 1)
+        // A bar sized for one row keeps to one row (a rare longer line slides). Otherwise a line
+        // that wraps unevenly may take one row more than planned, if the height has it.
+        return (fit.scale, fit.rows == 1 ? 1 : min(lineRows(room: base.room, scale: fit.scale), fit.rows + 1))
     }
+
+    /// Width the bar's text has: the window less the cover and the insets.
+    static func barTextWidth(layout: FloaterLayout, size: CGSize, metrics m: Metrics) -> CGFloat {
+        let showThumb = layout != .compact || size.width >= 340
+        return max(40, size.width - (showThumb ? m.p + m.thumb + m.gap : m.textInset) - m.textInset)
+    }
+
+    /// Most rows the sung line wraps onto in the bar.
+    static let maxLineRows = 3
+    /// Heights in the bar at scale 1: one row of the sung line, the space around its rows, and
+    /// the next line under them with its gap.
+    static let rowHeight = 24 * SweepLineView.rowHeight
+    static let rowPad = 24 * SweepLineView.rowPad
+    static let nextHeight: CGFloat = 21.6
+
+    /// The largest text scale a bar can hold, and the rows the longest line then takes: its
+    /// width has to fit on `rows` rows, and the rows plus the next line have to fit the height.
+    nonisolated static func barFit(textWidth: CGFloat, room: CGFloat, widest: CGFloat, maxRows: Int) -> (scale: CGFloat, rows: Int) {
+        var best: (scale: CGFloat, rows: Int) = (0, 1)
+        for n in 1...max(1, maxRows) {
+            // Wrapped rows are never perfectly even, so a tenth of the width is kept spare.
+            let byWidth = textWidth * (n == 1 ? 1 : CGFloat(n) * 0.9) / max(widest, 1)
+            let byHeight = room / (rowHeight * CGFloat(n) + rowPad + nextHeight)
+            // Text never goes below 0.6 (a line too long for that slides instead).
+            let scale = min(2.6, max(0.6, min(byWidth, byHeight)))
+            // Another row has to earn its place with clearly larger text.
+            if n == 1 || scale > best.scale * 1.2 { best = (scale, n) }
+        }
+        // Already at the smallest text and the longest line still doesn't fit (a narrow window):
+        // wrap it rather than slide it, if the rows leave the height uncrowded.
+        if best.rows == 1, best.scale * widest > textWidth {
+            for n in stride(from: maxRows, to: 1, by: -1)
+            where best.scale * (rowHeight * CGFloat(n) + rowPad + nextHeight) <= room * 0.75 {
+                best.rows = n
+                break
+            }
+        }
+        return best
+    }
+
+    /// Rows the sung line may take at a text scale, by what the height holds above the next line.
+    nonisolated static func lineRows(room: CGFloat, scale: CGFloat) -> Int {
+        max(1, min(maxLineRows, Int((room / max(scale, 0.01) - rowPad - nextHeight) / rowHeight + 0.02)))
+    }
+
     /// Shortest time between lyric redraws. Redrawing at a 120 or 144 Hz display's full rate
     /// costs twice the CPU for no visible gain on a slow sweep, so every second refresh is used
     /// there: 60 fps on 60 and 120 Hz displays, 72 fps on 144 Hz.
@@ -144,7 +212,8 @@ struct FloaterView: View {
     var body: some View {
         GeometryReader { geo in
             let layout = FloaterLayout(geo.size)
-            let s = Self.textScale(model: model, layout: layout, size: geo.size)
+            let fit = Self.textFit(model: model, layout: layout, size: geo.size)
+            let s = fit.scale
             // Bar layouts: the cover always follows the window height; only the text uses `s`.
             let m = Metrics(layout, geo.size, s, fixedText: true)
             let shape = RoundedRectangle(cornerRadius: m.outer, style: .continuous)
@@ -172,6 +241,7 @@ struct FloaterView: View {
             .gesture(WindowDragGesture())
             .environment(\.ui, s)
             .environment(\.metrics, m)
+            .environment(\.lineRows, fit.rows)
         }
         // Nearly invisible fill so the rounded-off corners still catch clicks for resizing.
         .background(Color.white.opacity(0.004))
@@ -291,6 +361,7 @@ private struct BarLayout: View {
 
     var body: some View {
         let showThumb = !compact || size.width >= 340
+        let column = min(textColumnWidth, FloaterView.barTextWidth(layout: compact ? .compact : .bar, size: size, metrics: m))
         HStack(spacing: m.gap) {
             if showThumb {
                 Thumb(art: model.art?.image, playing: model.state == .playing, size: m.thumb, radius: m.thumbRadius)
@@ -300,7 +371,7 @@ private struct BarLayout: View {
                 case .message(let msg):
                     Message(title: msg.title, subtitle: compact ? nil : msg.subtitle, shimmer: msg.shimmer)
                 case .synced(let lines):
-                    BarLyrics(lines: lines, model: model, showNext: !compact)
+                    BarLyrics(lines: lines, model: model, showNext: !compact, width: column)
                 case .noLyrics(let t, let reason):
                     NoLyricsBar(model: model, track: t, reason: reason, compact: compact)
                 }
@@ -322,7 +393,10 @@ private struct BarLyrics: View {
     let lines: [LyricLine]
     @ObservedObject var model: PlayerModel
     let showNext: Bool
+    /// Width of the text column, which a long line wraps to.
+    let width: CGFloat
     @Environment(\.ui) private var s
+    @Environment(\.lineRows) private var lineRows
 
     @Environment(\.metrics) private var m
 
@@ -342,6 +416,10 @@ private struct BarLyrics: View {
             let _ = model.noteDrawn(f.id)
             let levels = AudioBeat.shared.levels()
             let showBeats = BeatGate.open(f, levels: levels, enabled: model.beats)
+            // A line too long for the width wraps, where the bar has the height for more rows.
+            let maxRows = showNext ? lineRows : 1
+            let rows = SweepLineView.rowCount(text: f.text, fontSize: 24 * s, tracking: -0.2 * s,
+                                              width: width, maxRows: maxRows)
 
             ZStack(alignment: .leading) {
                 if showBeats {
@@ -363,9 +441,9 @@ private struct BarLyrics: View {
                             } else {
                                 SweepLine(text: f.text, lineIndex: f.lineIndex, lines: lines, model: model,
                                           clock: model.clock, playing: model.state == .playing,
-                                          karaoke: model.karaoke)
+                                          karaoke: model.karaoke, maxRows: maxRows, wrapWidth: width)
                                     .frame(maxWidth: .infinity)
-                                    .frame(height: 24 * s * 1.35)
+                                    .frame(height: 24 * s * (SweepLineView.rowHeight * CGFloat(rows) + SweepLineView.rowPad))
                                     .allowsHitTesting(false)
                                     .accessibilityElement()
                                     .accessibilityLabel(f.text)
@@ -399,7 +477,7 @@ private struct BarLyrics: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: m.thumb)
+            .frame(height: m.room)
             .animation(.smooth(duration: 0.55), value: showBeats)
         }
     }

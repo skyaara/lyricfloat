@@ -7,8 +7,9 @@ import SwiftUI
 /// that Core Animation moves across it, timed against the player's clock. Nothing is redrawn per
 /// frame, so a sung line costs the app no CPU: the window server does the moving.
 ///
-/// A line wider than the space slides left as it is sung, so the sung position stays in view,
-/// with soft fades on the clipped edges.
+/// A line wider than the space wraps onto more rows where it is given room for them (each row has
+/// its own fill, and they fill one after the other). Otherwise it slides left as it is sung, so
+/// the sung position stays in view, with soft fades on the clipped edges.
 struct SweepLine: NSViewRepresentable {
     let text: String
     let lineIndex: Int
@@ -20,13 +21,16 @@ struct SweepLine: NSViewRepresentable {
     let karaoke: Bool
     var size: CGFloat = 24      // design size; multiplied by the UI scale
     var follows = true          // slide long lines (off where the line is known to fit)
+    var maxRows = 1             // rows a long line may wrap onto before it slides instead
+    var wrapWidth: CGFloat = 0  // width to wrap at; 0 = the view's own width
 
     func makeNSView(context: Context) -> SweepLineView { SweepLineView() }
 
     func updateNSView(_ view: SweepLineView, context: Context) {
         let s = context.environment.ui
         view.apply(.init(text: text, fontSize: size * s, tracking: -0.2 * s, edge: 26 * s, fadeWidth: 24 * s,
-                         karaoke: karaoke, lineIndex: lineIndex, clock: clock, playing: playing, follows: follows),
+                         karaoke: karaoke, lineIndex: lineIndex, clock: clock, playing: playing, follows: follows,
+                         maxRows: maxRows, wrapWidth: wrapWidth),
                    lines: lines, model: model)
     }
 }
@@ -72,6 +76,8 @@ final class SweepLineView: NSView {
         var clock = -1
         var playing = false
         var follows = true
+        var maxRows = 1
+        var wrapWidth: CGFloat = 0
     }
 
     /// Unsung text is this opaque; sung text is fully opaque.
@@ -80,28 +86,50 @@ final class SweepLineView: NSView {
     /// this short are indistinguishable from it.
     static let step = 1.0 / 30
     static let maxSeconds = 60.0
+    /// Height of one wrapped row, as a multiple of the font size.
+    static let rowHeight: CGFloat = 1.2
+    /// Space above and below the rows together, as a multiple of the font size.
+    static let rowPad: CGFloat = 0.15
+
+    /// One row of text with its own fill.
+    private final class Row {
+        let glyphs = GlyphLayer()
+        let sweep = CAGradientLayer()
+        var start: CGFloat = 0      // where the row begins along the unwrapped line
+        var span: CGFloat = 0       // how much of the unwrapped line it holds
+        var width: CGFloat = 0      // width it is drawn at
+
+        init() {
+            sweep.startPoint = CGPoint(x: 0, y: 0.5)
+            sweep.endPoint = CGPoint(x: 1, y: 0.5)
+            glyphs.mask = sweep
+        }
+    }
+
+    private struct Layout: Equatable {
+        var text: String
+        var fontSize, tracking, scale, width, height, wrapWidth: CGFloat
+        var maxRows: Int
+    }
 
     private let viewport = CALayer()
-    private let glyphs = GlyphLayer()
-    private let sweep = CAGradientLayer()
+    private var rows = [Row()]
     private let fade = CAGradientLayer()
 
     private var config = Config()
     private var lines: [LyricLine] = []
     private weak var model: PlayerModel?
-    private var drawn: (text: String, fontSize: CGFloat, tracking: CGFloat)?
-    private var natural: CGFloat = 0
+    private var laidOut: Layout?
+    private var lineWidth: CGFloat = 0      // the whole line on one row
+    private var wrapped = false
     private var lastProgress = 0.0
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        for g in [sweep, fade] {
-            g.startPoint = CGPoint(x: 0, y: 0.5)
-            g.endPoint = CGPoint(x: 1, y: 0.5)
-        }
-        glyphs.mask = sweep
-        viewport.addSublayer(glyphs)
+        fade.startPoint = CGPoint(x: 0, y: 0.5)
+        fade.endPoint = CGPoint(x: 1, y: 0.5)
+        viewport.addSublayer(rows[0].glyphs)
         layer?.addSublayer(viewport)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -129,7 +157,7 @@ final class SweepLineView: NSView {
     }
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        drawn = nil     // redraw the text at the new pixel density
+        laidOut = nil   // redraw the text at the new pixel density
         install()
     }
 
@@ -150,6 +178,67 @@ final class SweepLineView: NSView {
         return -min(overflow, max(0, CGFloat(p) * w - viewWidth * 0.65))
     }
 
+    /// Fill of one wrapped row once `p` of the whole line is sung: rows fill one after another.
+    static func rowFill(progress p: Double, lineWidth: CGFloat, rowStart: CGFloat, rowSpan: CGFloat) -> Double {
+        guard rowSpan > 0 else { return p >= 1 ? 1 : 0 }
+        return Double(min(1, max(0, (CGFloat(p) * lineWidth - rowStart) / rowSpan)))
+    }
+
+    static func attributed(_ text: String, fontSize: CGFloat, tracking: CGFloat) -> NSAttributedString {
+        let font = NSFont(name: Helvetica.medium.rawValue, size: fontSize) ?? .systemFont(ofSize: fontSize, weight: .medium)
+        // `.tracking` is what SwiftUI's tracking() sets, so glyphs land where Text puts them.
+        return NSAttributedString(string: text, attributes: [.font: font, .tracking: tracking, .foregroundColor: NSColor.white])
+    }
+
+    /// Where to break a line that is too wide for `width`: at most `maxRows` rows, evened out so
+    /// the last one isn't a single stranded word. nil when the line fits on one row, or would
+    /// need more rows than allowed (it then stays on one row and slides).
+    static func wrap(_ string: NSAttributedString, width: CGFloat, maxRows: Int) -> [CFRange]? {
+        let length = string.length
+        guard maxRows > 1, width > 0, length > 1 else { return nil }
+        let setter = CTTypesetterCreateWithAttributedString(string)
+        func rows(_ w: CGFloat) -> [CFRange] {
+            var out: [CFRange] = []
+            var at = 0
+            while at < length, out.count <= maxRows {
+                let n = max(1, CTTypesetterSuggestLineBreak(setter, at, Double(w)))
+                out.append(CFRange(location: at, length: n))
+                at += n
+            }
+            return out
+        }
+        let text = string.string as NSString
+        func breaksBetweenWords(_ rows: [CFRange]) -> Bool {
+            rows.dropLast().allSatisfy { r in
+                guard let last = Unicode.Scalar(text.character(at: r.location + r.length - 1)) else { return false }
+                return CharacterSet.whitespacesAndNewlines.contains(last) || last == "-"
+            }
+        }
+        let greedy = rows(width)
+        guard greedy.count > 1, greedy.count <= maxRows else { return nil }
+        // The narrowest width that needs no more rows gives rows of about the same length.
+        var best = greedy
+        var low = width / CGFloat(greedy.count), high = width
+        for _ in 0..<7 {
+            let mid = (low + high) / 2
+            let r = rows(mid)
+            if r.count <= greedy.count, breaksBetweenWords(r) { best = r; high = mid } else { low = mid }
+        }
+        return best
+    }
+
+    private static var lastCount: (text: String, fontSize: CGFloat, tracking: CGFloat, width: CGFloat, maxRows: Int, rows: Int)?
+
+    /// Rows a line takes at a size and width, so the layout can give it exactly that much height.
+    static func rowCount(text: String, fontSize: CGFloat, tracking: CGFloat, width: CGFloat, maxRows: Int) -> Int {
+        guard maxRows > 1, !text.isEmpty else { return 1 }
+        if let c = lastCount, c.text == text, c.fontSize == fontSize, c.tracking == tracking, c.width == width,
+           c.maxRows == maxRows { return c.rows }
+        let n = wrap(attributed(text, fontSize: fontSize, tracking: tracking), width: width, maxRows: maxRows)?.count ?? 1
+        lastCount = (text, fontSize, tracking, width, maxRows, n)
+        return n
+    }
+
     // MARK: Diagnostics
 
     /// The line on screen now (the last one to be set up).
@@ -158,10 +247,11 @@ final class SweepLineView: NSView {
     /// How far, in points, the fill on screen is from where the player's clock puts it right now.
     /// Read from the presentation layer, i.e. what Core Animation is actually showing.
     func sweepError() -> Double? {
-        guard window != nil, natural > 0, let p = progress(at: Date()) else { return nil }
-        let shown = sweep.presentation()?.position.x ?? sweep.position.x
-        let wanted = Self.maskCenter(progress: config.karaoke ? p : 1, textWidth: natural, edge: config.edge)
-        return Double(abs(shown - wanted))
+        guard window != nil, lineWidth > 0, let p = progress(at: Date()) else { return nil }
+        // The row being sung: the first one that isn't full yet.
+        let row = rows.first { fill($0, p) < 1 } ?? rows[rows.count - 1]
+        let shown = row.sweep.presentation()?.position.x ?? row.sweep.position.x
+        return Double(abs(shown - maskX(row, p)))
     }
 
     // MARK: Animation
@@ -174,6 +264,68 @@ final class SweepLineView: NSView {
         return f.lineIndex == config.lineIndex && !f.isGap ? f.progress : nil
     }
 
+    private func fill(_ row: Row, _ p: Double) -> Double {
+        wrapped ? Self.rowFill(progress: p, lineWidth: lineWidth, rowStart: row.start, rowSpan: row.span) : p
+    }
+    private func maskX(_ row: Row, _ p: Double) -> CGFloat {
+        Self.maskCenter(progress: config.karaoke ? fill(row, p) : 1, textWidth: row.width, edge: config.edge)
+    }
+
+    private func setRowCount(_ n: Int) {
+        while rows.count < n {
+            let row = Row()
+            viewport.addSublayer(row.glyphs)
+            rows.append(row)
+        }
+        while rows.count > n { rows.removeLast().glyphs.removeFromSuperlayer() }
+    }
+
+    /// Draws the text: on one row, or wrapped onto several when it is allowed to and needs it.
+    private func layOut(_ wanted: Layout) {
+        let string = Self.attributed(config.text, fontSize: config.fontSize, tracking: config.tracking)
+        let whole = CTLineCreateWithAttributedString(string)
+        var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+        lineWidth = CGFloat(CTLineGetTypographicBounds(whole, &ascent, &descent, &leading))
+
+        func draw(_ row: Row, _ line: CTLine, ascent: CGFloat, descent: CGFloat, size: CGSize) {
+            row.glyphs.line = line
+            row.glyphs.ascent = ascent
+            row.glyphs.descent = descent
+            row.glyphs.contentsScale = wanted.scale
+            row.glyphs.bounds = CGRect(origin: .zero, size: size)
+            row.glyphs.setNeedsDisplay()
+        }
+
+        if let ranges = Self.wrap(string, width: wanted.wrapWidth, maxRows: wanted.maxRows) {
+            wrapped = true
+            setRowCount(ranges.count)
+            let setter = CTTypesetterCreateWithAttributedString(string)
+            let rowHeight = config.fontSize * Self.rowHeight
+            for (i, range) in ranges.enumerated() {
+                let row = rows[i]
+                let line = CTTypesetterCreateLine(setter, range)
+                var a: CGFloat = 0, d: CGFloat = 0, l: CGFloat = 0
+                let w = CGFloat(CTLineGetTypographicBounds(line, &a, &d, &l) - CTLineGetTrailingWhitespaceWidth(line))
+                row.start = CTLineGetOffsetForStringIndex(whole, range.location, nil)
+                row.span = w
+                row.width = ceil(w) + 2
+                draw(row, line, ascent: a, descent: d, size: CGSize(width: row.width, height: rowHeight))
+                // Layer coordinates run upwards: the first row is the top one.
+                let y = wanted.height / 2 + (CGFloat(ranges.count - 1) / 2 - CGFloat(i)) * rowHeight
+                row.glyphs.position = CGPoint(x: row.width / 2, y: y)
+            }
+        } else {
+            wrapped = false
+            setRowCount(1)
+            let row = rows[0]
+            row.start = 0
+            row.span = lineWidth
+            row.width = ceil(lineWidth) + 2
+            draw(row, whole, ascent: ascent, descent: descent, size: CGSize(width: row.width, height: wanted.height))
+        }
+        laidOut = wanted
+    }
+
     private func install() {
         // Not on screen (yet, or any more: a line that has been swapped out): nothing to time.
         guard window != nil, bounds.width > 0, bounds.height > 0, !config.text.isEmpty else { return }
@@ -183,40 +335,26 @@ final class SweepLineView: NSView {
 
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         let width = bounds.width, height = bounds.height
+        let wanted = Layout(text: config.text, fontSize: config.fontSize, tracking: config.tracking, scale: scale,
+                            width: width, height: height,
+                            wrapWidth: config.wrapWidth > 0 ? config.wrapWidth : width, maxRows: config.maxRows)
+        if laidOut != wanted { layOut(wanted) }
 
-        if drawn?.text != config.text || drawn?.fontSize != config.fontSize || drawn?.tracking != config.tracking
-            || glyphs.contentsScale != scale || glyphs.bounds.height != height {
-            let font = NSFont(name: Helvetica.medium.rawValue, size: config.fontSize)
-                ?? .systemFont(ofSize: config.fontSize, weight: .medium)
-            // `.tracking` is what SwiftUI's tracking() sets, so glyphs land where Text puts them.
-            let string = NSAttributedString(string: config.text, attributes: [
-                .font: font, .tracking: config.tracking, .foregroundColor: NSColor.white,
-            ])
-            let line = CTLineCreateWithAttributedString(string)
-            var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
-            let w = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-            natural = ceil(w) + 2
-            glyphs.line = line
-            glyphs.ascent = ascent
-            glyphs.descent = descent
-            glyphs.contentsScale = scale
-            glyphs.bounds = CGRect(x: 0, y: 0, width: natural, height: height)
-            glyphs.setNeedsDisplay()
-            drawn = (config.text, config.fontSize, config.tracking)
-        }
-
-        let follows = config.follows && natural > width
+        let natural = rows[0].width
+        let follows = !wrapped && config.follows && natural > width
         let viewWidth = follows ? width : natural
         viewport.frame = bounds
 
         // Mask: opaque (sung) | soft edge | unsungAlpha (unsung).
         let edge = config.edge
-        let maskWidth = Self.maskWidth(textWidth: natural, edge: edge)
-        sweep.bounds = CGRect(x: 0, y: 0, width: maskWidth, height: height)
-        sweep.colors = [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 1),
-                        CGColor(gray: 1, alpha: Self.unsungAlpha), CGColor(gray: 1, alpha: Self.unsungAlpha)]
-        sweep.locations = [0, NSNumber(value: Double((natural + edge) / maskWidth)),
-                           NSNumber(value: Double((natural + 2 * edge) / maskWidth)), 1]
+        for row in rows {
+            let maskWidth = Self.maskWidth(textWidth: row.width, edge: edge)
+            row.sweep.bounds = CGRect(x: 0, y: 0, width: maskWidth, height: row.glyphs.bounds.height)
+            row.sweep.colors = [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 1),
+                                CGColor(gray: 1, alpha: Self.unsungAlpha), CGColor(gray: 1, alpha: Self.unsungAlpha)]
+            row.sweep.locations = [0, NSNumber(value: Double((row.width + edge) / maskWidth)),
+                                   NSNumber(value: Double((row.width + 2 * edge) / maskWidth)), 1]
+        }
 
         // Edge fades for a line that doesn't fit.
         let solid = CGColor(gray: 0, alpha: 1), clear = CGColor(gray: 0, alpha: 0)
@@ -243,9 +381,6 @@ final class SweepLineView: NSView {
         }
         lastProgress = samples[samples.count - 1]
 
-        func maskX(_ p: Double) -> CGFloat {
-            Self.maskCenter(progress: config.karaoke ? p : 1, textWidth: natural, edge: edge)
-        }
         func textX(_ p: Double) -> CGFloat {
             natural / 2 + Self.slide(progress: p, textWidth: natural, viewWidth: viewWidth)
         }
@@ -257,13 +392,15 @@ final class SweepLineView: NSView {
 
         // Model values are where the animations end, so the line rests there afterwards.
         let last = samples[samples.count - 1]
-        sweep.position = CGPoint(x: maskX(last), y: height / 2)
-        glyphs.position = CGPoint(x: textX(last), y: height / 2)
+        for row in rows {
+            row.sweep.position = CGPoint(x: maskX(row, last), y: row.glyphs.bounds.height / 2)
+        }
+        if !wrapped { rows[0].glyphs.position = CGPoint(x: textX(last), y: height / 2) }
         if follows { fade.colors = fadeColors(last) }
 
         Self.current = self
         let duration = Double(samples.count - 1) * Self.step
-        let begin = glyphs.convertTime(CACurrentMediaTime(), from: nil)
+        let begin = rows[0].glyphs.convertTime(CACurrentMediaTime(), from: nil)
         func run(_ layer: CALayer, _ keyPath: String, _ values: [Any]) {
             guard samples.count > 1 else { layer.removeAnimation(forKey: keyPath); return }
             let a = CAKeyframeAnimation(keyPath: keyPath)
@@ -275,8 +412,11 @@ final class SweepLineView: NSView {
             a.isRemovedOnCompletion = false
             layer.add(a, forKey: keyPath)      // replaces the one timed against the old clock
         }
-        run(sweep, "position.x", samples.map(maskX))
-        run(glyphs, "position.x", samples.map(textX))
+        for row in rows {
+            run(row.sweep, "position.x", samples.map { maskX(row, $0) })
+            if wrapped { row.glyphs.removeAnimation(forKey: "position.x") }
+        }
+        if !wrapped { run(rows[0].glyphs, "position.x", samples.map(textX)) }
         if follows { run(fade, "colors", samples.map(fadeColors)) } else { fade.removeAnimation(forKey: "colors") }
     }
 }
