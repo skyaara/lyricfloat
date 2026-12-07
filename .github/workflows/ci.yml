@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test and build
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Test
+        run: swift test
+
+      # The same script a release uses, ad-hoc signed: both architectures, the bundle layout,
+      # Info.plist and entitlements all get exercised.
+      - name: Build the app
+        run: SIGN_ID=- ./build.sh
+
+      - name: Check the bundle
+        run: |
+          APP=build/LyricFloat.app
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --verify --strict --verbose=2 "$APP"
+          archs=$(lipo -archs "$APP/Contents/MacOS/LyricFloat")
+          echo "Architectures: $archs"
+          [[ "$archs" == *arm64* && "$archs" == *x86_64* ]]
+
+      - name: Check the shell scripts parse
+        run: for f in build.sh release.sh; do bash -n "$f"; done

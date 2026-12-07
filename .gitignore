@@ -1,0 +1,13 @@
+# SwiftPM and the app bundle / disk images the scripts produce
+.build/
+build/
+dist/
+.swiftpm/
+*.xcodeproj
+xcuserdata/
+
+# The kit the site's films were shot with: scripts tied to one desk, and a demo song used under
+# a licence that does not cover passing it on. Not part of the app.
+scripts/demo/
+
+.DS_Store

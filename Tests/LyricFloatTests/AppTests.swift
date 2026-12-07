@@ -1,0 +1,624 @@
+import AppKit
+import Foundation
+import Testing
+@testable import LyricFloat
+
+// MARK: - Spotify AppleScript results
+
+@Suite struct SpotifyParsingTests {
+    func list(_ items: [NSAppleEventDescriptor]) -> NSAppleEventDescriptor {
+        let l = NSAppleEventDescriptor.list()
+        for (i, d) in items.enumerated() { l.insert(d, at: i + 1) }
+        return l
+    }
+    func str(_ s: String) -> NSAppleEventDescriptor { NSAppleEventDescriptor(string: s) }
+    func num(_ d: Double) -> NSAppleEventDescriptor { NSAppleEventDescriptor(double: d) }
+    func int(_ i: Int32) -> NSAppleEventDescriptor { NSAppleEventDescriptor(int32: i) }
+    let now = Date(timeIntervalSince1970: 1000)
+
+    @Test func playing() {
+        let s = Spotify.snapshot(quick: list([str("playing"), num(42.5), str("spotify:track:1")]), sampledAt: now)
+        #expect(s.state == .playing && s.position == 42.5 && s.trackID == "spotify:track:1")
+        #expect(s.sampledAt == now && !s.failed && !s.permissionDenied && s.track == nil)
+    }
+
+    @Test func paused() {
+        let s = Spotify.snapshot(quick: list([str("paused"), int(7), str("spotify:track:1")]), sampledAt: now)
+        #expect(s.state == .paused && s.position == 7)
+    }
+
+    @Test func stoppedAndMalformed() {
+        #expect(Spotify.snapshot(quick: list([str("stopped")]), sampledAt: now).state == .stopped)
+        #expect(Spotify.snapshot(quick: list([]), sampledAt: now).state == .stopped)
+        #expect(Spotify.snapshot(quick: list([str("playing"), num(1)]), sampledAt: now).state == .stopped)
+        #expect(Spotify.snapshot(quick: list([str("playing"), num(1), str("")]), sampledAt: now).state == .stopped)
+        #expect(Spotify.snapshot(quick: str("garbage"), sampledAt: now).state == .stopped)
+    }
+
+    @Test func badPositionsAreClamped() {
+        #expect(Spotify.snapshot(quick: list([str("playing"), num(-3), str("id")]), sampledAt: now).position == 0)
+        #expect(Spotify.snapshot(quick: list([str("playing"), num(.nan), str("id")]), sampledAt: now).position == 0)
+    }
+
+    @Test func errors() {
+        let denied = Spotify.snapshot(errorCode: -1743)
+        #expect(denied.permissionDenied && !denied.failed)
+        for code in [-600, -1712, -1728, 0] {
+            let s = Spotify.snapshot(errorCode: code)
+            #expect(s.failed && !s.permissionDenied, "code \(code)")
+        }
+    }
+
+    @Test func trackMetadata() {
+        let t = Spotify.track(from: list([str("spotify:track:9"), str("Name"), str("Artist"), str("Album"),
+                                          int(215_000), str("https://i.scdn.co/x")]))
+        #expect(t == TrackInfo(id: "spotify:track:9", name: "Name", artist: "Artist", album: "Album",
+                               duration: 215, artworkURL: "https://i.scdn.co/x"))
+        // Duration as a real, empty artwork (local files).
+        let local = Spotify.track(from: list([str("spotify:local:a:b:c:1"), str("c"), str("a"), str("b"), num(61_500), str("")]))
+        #expect(local?.duration == 61.5 && local?.artworkURL == "")
+        #expect(Spotify.track(from: list([str("id"), str("only two")])) == nil)
+        #expect(Spotify.track(from: list([str(""), str(""), str(""), str(""), int(0), str("")])) == nil)
+    }
+}
+
+// MARK: - Player model
+
+@MainActor
+@Suite(.serialized) struct PlayerModelTests {
+    let defaults: UserDefaults
+    init() {
+        let name = "LyricFloatTests-\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+    }
+
+    static let track = TrackInfo(id: "spotify:track:a", name: "A", artist: "X", album: "Y", duration: 180, artworkURL: "")
+    static let other = TrackInfo(id: "spotify:track:b", name: "B", artist: "X", album: "Y", duration: 120, artworkURL: "")
+    static let synced = LyricsState.synced([LyricLine(index: 0, start: 0, end: nil, text: "hi", words: [])], wordSynced: false)
+
+    func model(lyrics: @escaping (TrackInfo) async -> LyricsState = { _ in PlayerModelTests.synced }) -> PlayerModel {
+        PlayerModel(defaults: defaults, lyricsLoader: lyrics, artworkLoader: { _ in nil })
+    }
+
+    func snap(_ state: PlaybackState, _ pos: Double, _ track: TrackInfo? = track, at: Date, withMeta: Bool = true) -> SpotifySnapshot {
+        SpotifySnapshot(state: state, position: pos, trackID: track?.id, track: withMeta ? track : nil, sampledAt: at)
+    }
+
+    func waitFor(_ cond: @MainActor () -> Bool) async {
+        for _ in 0..<200 where !cond() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    @Test func startsIdle() {
+        let m = model()
+        #expect(m.state == .notRunning && m.track == nil && m.lyrics == .idle && !m.needsPermission)
+    }
+
+    @Test func newTrackLoadsLyrics() async {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        #expect(m.state == .playing && m.track == Self.track && m.lyrics == .loading)
+        await waitFor { m.lyrics == Self.synced }
+        #expect(m.lyrics == Self.synced)
+    }
+
+    @Test func positionRunsBetweenPolls() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        #expect(abs(m.position(at: t0.addingTimeInterval(1.5)) - 11.5) < 1e-6)
+        #expect(abs(m.remaining(at: t0) - 170) < 1e-6)
+    }
+
+    @Test func pauseFreezesPosition() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        m.apply(snap(.paused, 12, at: t0.addingTimeInterval(2)))
+        #expect(m.state == .paused)
+        #expect(m.position(at: t0.addingTimeInterval(60)) == 12)
+    }
+
+    @Test func seekJumpsImmediately() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        m.apply(snap(.playing, 90, at: t0.addingTimeInterval(0.5)))
+        #expect(abs(m.position(at: t0.addingTimeInterval(0.5)) - 90) < 1e-6)
+    }
+
+    @Test func smallDriftIsEasedInNotSnapped() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        let t1 = t0.addingTimeInterval(1)
+        m.apply(snap(.playing, 11.3, at: t1))                       // 0.3 s ahead of our clock
+        #expect(abs(m.position(at: t1) - 11) < 1e-6)               // no jump at the poll
+        #expect(abs(m.position(at: t1.addingTimeInterval(2)) - 13.3) < 1e-6)   // fully caught up later
+        // Monotone while catching up.
+        var last = m.position(at: t1)
+        for k in 1...100 {
+            let p = m.position(at: t1.addingTimeInterval(Double(k) * 0.01))
+            #expect(p >= last)
+            last = p
+        }
+    }
+
+    @Test func tinyDriftIsIgnored() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        m.apply(snap(.playing, 11.01, at: t0.addingTimeInterval(1)))
+        #expect(abs(m.position(at: t0.addingTimeInterval(1)) - 11) < 1e-6)
+    }
+
+    @Test func busySpotifyKeepsTheLastState() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        m.apply(Spotify.snapshot(errorCode: -1712))
+        #expect(m.state == .playing && m.track == Self.track)
+    }
+
+    @Test func permissionDeniedIsReported() {
+        let m = model()
+        m.apply(Spotify.snapshot(errorCode: -1743))
+        #expect(m.needsPermission)
+        m.apply(snap(.playing, 1, at: Date()))
+        #expect(!m.needsPermission)
+    }
+
+    @Test func stoppingClearsTheTrack() {
+        let m = model()
+        m.apply(snap(.playing, 10, at: Date()))
+        m.apply(SpotifySnapshot(state: .stopped, position: 0))
+        #expect(m.state == .stopped && m.track == nil && m.lyrics == .idle)
+        m.apply(SpotifySnapshot(state: .notRunning, position: 0))
+        #expect(m.state == .notRunning)
+    }
+
+    @Test func missingMetadataWaitsForTheNextPoll() {
+        let m = model()
+        m.apply(snap(.playing, 1, at: Date(), withMeta: false))
+        #expect(m.track == nil)
+        m.apply(snap(.playing, 1.5, at: Date()))
+        #expect(m.track == Self.track)
+    }
+
+    @Test func lyricsForASkippedTrackAreDropped() async {
+        // The first track's lyrics arrive after the user already skipped to the next one.
+        let gate = Gate()
+        let m = model(lyrics: { t in
+            if t.id == PlayerModelTests.track.id { await gate.wait(); return PlayerModelTests.synced }
+            return .notFound
+        })
+        m.apply(snap(.playing, 1, Self.track, at: Date()))
+        m.apply(snap(.playing, 0, Self.other, at: Date()))
+        await waitFor { m.lyrics == .notFound }
+        await gate.open()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(m.track == Self.other && m.lyrics == .notFound)
+    }
+
+    @Test func offsetIsClampedAndSaved() {
+        let m = model()
+        m.offset = 0.25
+        #expect(defaults.double(forKey: "syncOffset") == 0.25)
+        m.offset = 99
+        #expect(m.offset == PlayerModel.maxOffset && defaults.double(forKey: "syncOffset") == PlayerModel.maxOffset)
+        m.offset = -.infinity
+        #expect(m.offset == -PlayerModel.maxOffset)
+        m.offset = .nan
+        #expect(m.offset == 0)
+    }
+
+    @Test func offsetShiftsPosition() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.paused, 10, at: t0))
+        m.offset = 0.5
+        #expect(m.position(at: t0) == 10.5)
+    }
+
+    @Test func settingsPersistAcrossLaunches() {
+        let m = model()
+        m.karaoke = false; m.beats = false; m.textSize = .large; m.style = .glass; m.offset = -1.25
+        let again = model()
+        #expect(!again.karaoke && !again.beats && again.textSize == .large && again.style == .glass && again.offset == -1.25)
+    }
+
+    @Test func badSavedSettingsFallBackToDefaults() {
+        defaults.set("nonsense", forKey: "textSize")
+        defaults.set("nonsense", forKey: "style")
+        defaults.set(500.0, forKey: "syncOffset")
+        let m = model()
+        #expect(m.textSize == .window && m.style == .album && m.offset == PlayerModel.maxOffset && m.karaoke && m.beats)
+    }
+
+    @Test func closeButtonCallsTheApp() {
+        let m = model()
+        var closed = 0
+        m.onClose = { closed += 1 }
+        m.close()
+        #expect(closed == 1)
+        let unwired = model()
+        unwired.close()   // no handler: must not crash
+    }
+
+    @Test func artCacheStaysBounded() async {
+        let image = NSImage(size: NSSize(width: 1, height: 1))
+        let bundle = ArtworkBundle(image: image, blurred: image, accent: .red, brightness: 0.5)
+        let m = PlayerModel(defaults: defaults, lyricsLoader: { _ in .notFound }, artworkLoader: { _ in bundle })
+        for i in 0..<20 {
+            let t = TrackInfo(id: "t\(i)", name: "\(i)", artist: "", album: "", duration: 100, artworkURL: "https://x/\(i)")
+            m.apply(SpotifySnapshot(state: .playing, position: 0, trackID: t.id, track: t, sampledAt: Date()))
+            await waitFor { m.art != nil && m.cachedArtCount > 0 }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(m.cachedArtCount <= PlayerModel.artCacheLimit)
+        #expect(m.art != nil)
+    }
+
+    @Test func localFileClearsThePreviousCover() async {
+        let image = NSImage(size: NSSize(width: 1, height: 1))
+        let bundle = ArtworkBundle(image: image, blurred: image, accent: .red, brightness: 0.5)
+        let m = PlayerModel(defaults: defaults, lyricsLoader: { _ in .notFound }, artworkLoader: { _ in bundle })
+        let withArt = TrackInfo(id: "a", name: "a", artist: "", album: "", duration: 100, artworkURL: "https://x")
+        m.apply(SpotifySnapshot(state: .playing, position: 0, trackID: "a", track: withArt, sampledAt: Date()))
+        await waitFor { m.art != nil }
+        let local = TrackInfo(id: "spotify:local:x", name: "x", artist: "", album: "", duration: 100, artworkURL: "")
+        m.apply(SpotifySnapshot(state: .playing, position: 0, trackID: local.id, track: local, sampledAt: Date()))
+        #expect(m.art == nil)
+    }
+
+    @Test func adsAndPodcastsAreNotLookedUp() async {
+        let calls = Counter()
+        let m = model(lyrics: { _ in await calls.bump(); return PlayerModelTests.synced })
+        let ad = TrackInfo(id: "spotify:ad:000", name: "Advertisement", artist: "", album: "", duration: 30, artworkURL: "")
+        m.apply(snap(.playing, 0, ad, at: Date()))
+        #expect(m.lyrics == .notFound)
+        let episode = TrackInfo(id: "spotify:episode:1", name: "Episode 1", artist: "A Show", album: "", duration: 3000, artworkURL: "")
+        m.apply(snap(.playing, 0, episode, at: Date()))
+        #expect(m.lyrics == .notFound)
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(await calls.value == 0)
+        #expect(Self.track.isSong && !ad.isSong && !episode.isSong)
+        #expect(TrackInfo(id: "spotify:local:a:b:c:1", name: "c", artist: "a", album: "b", duration: 1, artworkURL: "").isSong)
+    }
+
+    @Test func failedLookupIsRetriedWhileTheSongPlays() async {
+        let calls = Counter()
+        let m = model(lyrics: { _ in await calls.bump() < 2 ? .failed : PlayerModelTests.synced })
+        m.apply(snap(.playing, 0, at: Date()))
+        await waitFor { m.lyrics == .failed }
+        #expect(m.lyrics == .failed)
+        // Not due yet: nothing happens.
+        m.retryLyricsIfDue(now: Date())
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(await calls.value == 1)
+        // Due: looked up again, and the "offline" message stays up until the answer arrives.
+        m.retryLyricsIfDue(now: Date().addingTimeInterval(PlayerModel.lyricsRetryDelay(afterAttempt: 1) + 0.1))
+        #expect(m.lyrics == .failed)
+        await waitFor { m.lyrics == Self.synced }
+        #expect(m.lyrics == Self.synced)
+        #expect(await calls.value == 2)
+        // Found lyrics are never looked up again.
+        m.retryLyricsIfDue(now: .distantFuture)
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(await calls.value == 2)
+    }
+
+    @Test func retriesBackOff() {
+        let delays = (1...7).map { PlayerModel.lyricsRetryDelay(afterAttempt: $0) }
+        #expect(delays == delays.sorted() && delays.first == 3 && delays.last == 60)
+        #expect(PlayerModel.lyricsRetryDelay(afterAttempt: 0) == 60)
+    }
+
+    @Test func skippingCancelsTheOldLookup() async {
+        let cancelled = Counter()
+        let m = model(lyrics: { t in
+            guard t.id == PlayerModelTests.track.id else { return .notFound }
+            try? await Task.sleep(for: .seconds(5))
+            if Task.isCancelled { await cancelled.bump() }
+            return PlayerModelTests.synced
+        })
+        m.apply(snap(.playing, 1, Self.track, at: Date()))
+        try? await Task.sleep(for: .milliseconds(20))
+        m.apply(snap(.playing, 0, Self.other, at: Date()))
+        await waitFor { m.lyrics == .notFound }
+        for _ in 0..<100 where await cancelled.value == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(await cancelled.value == 1)
+        #expect(m.track == Self.other && m.lyrics == .notFound)
+    }
+
+    @Test func clockMovesOnlyWhenTheTimingChanges() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        let started = m.clock
+        // On time: nothing to re-time.
+        m.apply(snap(.playing, 10.5, at: t0.addingTimeInterval(0.5), withMeta: false))
+        #expect(m.clock == started)
+        // Drift, a seek, a pause and a sync nudge each re-time the animations.
+        m.apply(snap(.playing, 11.2, at: t0.addingTimeInterval(1), withMeta: false))
+        #expect(m.clock == started + 1)
+        m.apply(snap(.playing, 90, at: t0.addingTimeInterval(1.5), withMeta: false))
+        #expect(m.clock == started + 2)
+        m.apply(snap(.paused, 90.5, at: t0.addingTimeInterval(2), withMeta: false))
+        #expect(m.clock == started + 3)
+        // A seek while paused moves the lyrics too (it used to wait for the next play).
+        m.apply(snap(.paused, 30, at: t0.addingTimeInterval(3), withMeta: false))
+        #expect(m.clock == started + 4 && m.position(at: Date()) == 30)
+        m.offset = 0.5
+        #expect(m.clock == started + 5)
+    }
+
+    @Test func aStaleLineOnScreenIsCaughtUp() async {
+        let lines = [LyricLine(index: 0, start: 0, end: nil, text: "one", words: []),
+                     LyricLine(index: 1, start: 5, end: nil, text: "two", words: [])]
+        let m = model(lyrics: { _ in .synced(lines, wordSynced: false) })
+        m.apply(snap(.playing, 6, at: Date()))
+        await waitFor { m.lyricsSummary.hasPrefix("synced") }
+        #expect(m.expectedLine == 1)
+        // The view last drew line 0: the model asks for a redraw.
+        m.noteDrawn(0)
+        let before = m.lyricStep
+        m.catchUpLyrics()
+        #expect(m.lyricStep == before + 1)
+        // Up to date: nothing to do. Hidden or paused: nothing to do either.
+        m.noteDrawn(1)
+        m.catchUpLyrics()
+        #expect(m.lyricStep == before + 1)
+        m.noteDrawn(0)
+        m.visible = false
+        m.catchUpLyrics()
+        #expect(m.lyricStep == before + 1)
+    }
+
+    @Test func sweepGeometry() {
+        typealias V = SweepLineView
+        let w: CGFloat = 300, edge: CGFloat = 26
+        let half = V.maskWidth(textWidth: w, edge: edge) / 2
+        // The soft edge sits `w + edge` into the mask. Nothing sung: it ends where the text starts.
+        let edgeStart = { (p: Double) in V.maskCenter(progress: p, textWidth: w, edge: edge) - half + w + edge }
+        #expect(abs(edgeStart(0) - (-edge)) < 0.001)
+        // All sung: it starts where the text ends.
+        #expect(abs(edgeStart(1) - w) < 0.001)
+        // The mask always covers the whole text.
+        for p in [0.0, 0.3, 1.0] {
+            let c = V.maskCenter(progress: p, textWidth: w, edge: edge)
+            #expect(c - half <= 0 && c + half >= w)
+        }
+        // A line that fits never slides; a long one follows the sung position and stops at its end.
+        #expect(V.slide(progress: 1, textWidth: 300, viewWidth: 400) == 0)
+        #expect(V.slide(progress: 0.2, textWidth: 1000, viewWidth: 400) == 0)
+        #expect(V.slide(progress: 0.5, textWidth: 1000, viewWidth: 400) == -240)
+        #expect(V.slide(progress: 1, textWidth: 1000, viewWidth: 400) == -600)
+        let xs = stride(from: 0.0, through: 1.0, by: 0.01).map { V.slide(progress: $0, textWidth: 1000, viewWidth: 400) }
+        #expect(zip(xs, xs.dropFirst()).allSatisfy { $1 <= $0 })
+    }
+
+    @Test func pollsOnlyAsOftenAsNeeded() {
+        #expect(PlayerModel.pollInterval(state: .playing, remaining: 100, visible: true) == 0.5)
+        #expect(PlayerModel.pollInterval(state: .playing, remaining: 2, visible: true) == 0.2)
+        #expect(PlayerModel.pollInterval(state: .paused, remaining: 2, visible: true) == 1)
+        #expect(PlayerModel.pollInterval(state: .notRunning, remaining: 0, visible: true) == 1)
+        #expect(PlayerModel.pollInterval(state: .playing, remaining: 2, visible: false) == 2)
+    }
+}
+
+actor Counter {
+    private(set) var value = 0
+    @discardableResult func bump() -> Int { value += 1; return value }
+}
+
+actor Gate {
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+}
+
+// MARK: - Resizing
+
+@Suite struct ResizeTests {
+    let size = CGSize(width: 600, height: 112)
+
+    @Test func cornersEdgesAndMiddle() {
+        func hit(_ x: CGFloat, _ y: CGFloat, _ mode: ResizeMode = .both) -> ResizeEdges {
+            ResizeEdges.hit(NSPoint(x: x, y: y), size: size, mode: mode)
+        }
+        #expect(hit(2, 2) == [.left, .bottom])
+        #expect(hit(2, 110) == [.left, .top])
+        #expect(hit(598, 2) == [.right, .bottom])
+        #expect(hit(598, 110) == [.right, .top])
+        #expect(hit(3, 56) == .left)
+        #expect(hit(597, 56) == .right)
+        #expect(hit(300, 3) == .bottom)
+        #expect(hit(300, 109) == .top)
+        #expect(hit(300, 56).isEmpty)
+        #expect(hit(-1, 56).isEmpty && hit(601, 56).isEmpty && hit(300, -1).isEmpty && hit(300, 113).isEmpty)
+    }
+
+    @Test func modesLimitDirections() {
+        let corner = NSPoint(x: 2, y: 2)
+        #expect(ResizeEdges.hit(corner, size: size, mode: .width) == .left)
+        #expect(ResizeEdges.hit(corner, size: size, mode: .height) == .bottom)
+        #expect(ResizeEdges.hit(corner, size: size, mode: .locked).isEmpty)
+        #expect(ResizeEdges.hit(NSPoint(x: 300, y: 3), size: size, mode: .width).isEmpty)
+        #expect(ResizeEdges.hit(NSPoint(x: 3, y: 56), size: size, mode: .height).isEmpty)
+    }
+
+    @Test func dragKeepsTheOppositeEdgePinned() {
+        let start = NSRect(x: 100, y: 100, width: 600, height: 112)
+        let minS = FloaterView.minSize, maxS = FloaterView.maxSize
+        let wider = ResizeEdges.right.resized(start, dx: 50, dy: 0, min: minS, max: maxS)
+        #expect(wider == NSRect(x: 100, y: 100, width: 650, height: 112))
+        let fromLeft = ResizeEdges.left.resized(start, dx: 50, dy: 0, min: minS, max: maxS)
+        #expect(fromLeft.maxX == start.maxX && fromLeft.width == 550)
+        let fromBottom = ResizeEdges.bottom.resized(start, dx: 0, dy: -30, min: minS, max: maxS)
+        #expect(fromBottom.maxY == start.maxY && fromBottom.height == 142)
+    }
+
+    @Test func dragStopsAtTheLimits() {
+        let start = NSRect(x: 100, y: 100, width: 600, height: 112)
+        let minS = FloaterView.minSize, maxS = FloaterView.maxSize
+        let tiny = ResizeEdges([.left, .bottom]).resized(start, dx: 5000, dy: 5000, min: minS, max: maxS)
+        #expect(tiny.size == minS && tiny.maxX == start.maxX && tiny.maxY == start.maxY)
+        let huge = ResizeEdges([.right, .top]).resized(start, dx: 9000, dy: 9000, min: minS, max: maxS)
+        #expect(huge.size == maxS && huge.origin == start.origin)
+    }
+
+    @Test func modeTitlesAndRawValuesRoundTrip() {
+        for mode in ResizeMode.allCases { #expect(ResizeMode(rawValue: mode.rawValue) == mode && !mode.title.isEmpty) }
+    }
+}
+
+// MARK: - Layout
+
+@Suite struct LayoutTests {
+    @Test(arguments: [
+        (CGSize(width: 600, height: 52), FloaterLayout.compact),
+        (CGSize(width: 600, height: 77), .compact),
+        (CGSize(width: 600, height: 78), .bar),
+        (CGSize(width: 600, height: 112), .bar),
+        (CGSize(width: 2000, height: 300), .bar),     // very wide stays a bar
+        (CGSize(width: 420, height: 300), .card),
+        (CGSize(width: 600, height: 190), .card),
+        (CGSize(width: 600, height: 189), .bar),
+    ])
+    func layoutForSize(size: CGSize, expected: FloaterLayout) {
+        #expect(FloaterLayout(size) == expected)
+    }
+
+    /// Every layout across the whole allowed size range keeps sane, non-negative metrics, and the
+    /// hover controls (transport + close) always fit inside the window.
+    @Test func metricsStaySaneEverywhere() {
+        for w in stride(from: FloaterView.minSize.width, through: FloaterView.maxSize.width, by: 97) {
+            for h in stride(from: FloaterView.minSize.height, through: FloaterView.maxSize.height, by: 23) {
+                let size = CGSize(width: w, height: h)
+                let layout = FloaterLayout(size)
+                for fixed in [true, false] {
+                    let s = layout.scale(size)
+                    let m = Metrics(layout, size, s, fixedText: fixed)
+                    #expect(m.p > 0 && m.thumb > 0 && m.control > 0 && m.closeSize > 0, "\(size) \(layout)")
+                    #expect(m.outer <= h / 2 + 0.01, "\(size) \(layout)")
+                    #expect(m.controlsHeight <= h, "\(size) \(layout)")
+                    #expect(m.closeSize <= m.controlsHeight)
+                    #expect(m.controlsWidth < w, "\(size) \(layout) controls \(m.controlsWidth)")
+                }
+            }
+        }
+    }
+
+    @Test func textSizesAreOrdered() {
+        #expect(TextSize.window.fixedScale == nil)
+        #expect(TextSize.small.fixedScale! < TextSize.medium.fixedScale! && TextSize.medium.fixedScale! < TextSize.large.fixedScale!)
+        for t in TextSize.allCases { #expect(TextSize(rawValue: t.rawValue) == t) }
+        for st in FloaterStyle.allCases { #expect(FloaterStyle(rawValue: st.rawValue) == st) }
+    }
+}
+
+// MARK: - Beat bars
+
+@Suite struct BeatTests {
+    func frame(gap: Bool, length: Double, remaining: Double) -> LyricFrame {
+        LyricFrame(id: 0, text: "", progress: 0, isGap: gap, gapProgress: 0, gapRemaining: remaining, gapLength: length, next: nil)
+    }
+    var live: AudioBeat.Levels { AudioBeat.Levels(updated: Date(), lastLoud: Date()) }
+
+    @Test func gateOpensOnlyForRealBreaks() {
+        #expect(BeatGate.open(frame(gap: true, length: 10, remaining: 5), levels: live, enabled: true))
+        #expect(!BeatGate.open(frame(gap: true, length: 10, remaining: 5), levels: live, enabled: false))
+        #expect(!BeatGate.open(frame(gap: false, length: 10, remaining: 5), levels: live, enabled: true))
+        #expect(!BeatGate.open(frame(gap: true, length: 2, remaining: 1.5), levels: live, enabled: true))   // too short
+        #expect(!BeatGate.open(frame(gap: true, length: 10, remaining: 0.5), levels: live, enabled: true))  // about to end
+        #expect(!BeatGate.open(frame(gap: true, length: 10, remaining: 5), levels: AudioBeat.Levels(), enabled: true)) // silence
+    }
+
+    @Test func signalNeedsFreshLoudAudio() {
+        #expect(live.hasSignal)
+        #expect(!AudioBeat.Levels().hasSignal)
+        #expect(!AudioBeat.Levels(updated: Date().addingTimeInterval(-1), lastLoud: Date()).hasSignal)
+        #expect(!AudioBeat.Levels(updated: Date(), lastLoud: Date().addingTimeInterval(-2)).hasSignal)
+    }
+
+    func sine(_ hz: Float, rate: Float, count: Int, amp: Float = 0.5, phase: Int = 0) -> [Float] {
+        (0..<count).map { amp * sin(2 * .pi * hz * Float($0 + phase) / rate) }
+    }
+
+    @Test func silenceHasNoSignal() {
+        let a = AudioBeat()
+        for _ in 0..<20 { a.feed([Float](repeating: 0, count: 512)) }
+        let l = a.levels()
+        #expect(!l.hasSignal)
+        #expect(l.level == 0)
+    }
+
+    @Test func bassLightsTheLowBars() {
+        let a = AudioBeat()
+        for k in 0..<60 { a.feed(sine(80, rate: 48_000, count: 512, phase: k * 512)) }
+        let l = a.levels()
+        #expect(l.hasSignal)
+        let low = l.bands[0..<8].reduce(0, +), high = l.bands[24...].reduce(0, +)
+        #expect(low > high)
+        #expect(l.bands.allSatisfy { $0 >= 0 && $0 <= 1 })
+    }
+
+    @Test func trebleLightsTheHighBars() {
+        let a = AudioBeat()
+        for k in 0..<60 { a.feed(sine(8_000, rate: 48_000, count: 512, phase: k * 512)) }
+        let l = a.levels()
+        #expect(l.bands[24...].reduce(0, +) > l.bands[0..<8].reduce(0, +))
+    }
+
+    /// Bluetooth headsets in call mode run at 16 or 24 kHz; 14 kHz used to index past the spectrum.
+    @Test(arguments: [8_000, 16_000, 22_050, 24_000, 44_100, 48_000, 96_000, 192_000] as [Float])
+    func anySampleRateIsSafe(rate: Float) {
+        let a = AudioBeat()
+        a.sampleRate = rate
+        for k in 0..<10 { a.feed(sine(440, rate: rate, count: 700, phase: k * 700)) }
+        #expect(a.levels().bands.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })
+    }
+
+    @Test func oddBlockSizes() {
+        let a = AudioBeat()
+        for n in [1, 3, 511, 1023, 1024, 1025, 4096, 0] { a.feed(sine(200, rate: 48_000, count: n)) }
+        #expect(a.levels().bands.count == AudioBeat.bandCount)
+    }
+
+    /// A kick pattern (bass bursts over a steady hi-hat) produces beat pulses; a steady tone doesn't.
+    @Test func kicksProduceBeatPulses() {
+        let a = AudioBeat()
+        var peak: Float = 0, phase = 0
+        for cycle in 0..<6 {
+            for k in 0..<24 {
+                var block = sine(6_000, rate: 48_000, count: 512, amp: 0.1, phase: phase)
+                if k < 6 {
+                    let kick = sine(60, rate: 48_000, count: 512, amp: 0.9, phase: phase)
+                    block = zip(block, kick).map { $0 + $1 }
+                }
+                phase += 512
+                a.feed(block)
+                if cycle >= 2 { peak = max(peak, a.levels().beat) }
+            }
+        }
+        #expect(peak > 0.2)
+
+        let steady = AudioBeat()
+        var steadyPeak: Float = 0
+        for k in 0..<150 {
+            steady.feed(sine(60, rate: 48_000, count: 512, amp: 0.5, phase: k * 512))
+            if k > 60 { steadyPeak = max(steadyPeak, steady.levels().beat) }
+        }
+        #expect(steadyPeak < 0.1)
+    }
+}

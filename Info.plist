@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>LyricFloat</string>
+    <key>CFBundleDisplayName</key><string>LyricFloat</string>
+    <key>CFBundleIdentifier</key><string>app.lyricfloat.LyricFloat</string>
+    <key>CFBundleExecutable</key><string>LyricFloat</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>103</string>
+    <key>LFReleaseName</key><string>1.0 RC4</string>
+    <key>NSHumanReadableCopyright</key><string>© 2026 Aakash Reddy Kondampally</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSAudioCaptureUsageDescription</key><string>LyricFloat listens to Spotify’s audio to animate beat bars during instrumental parts. Audio is analysed on your Mac and never recorded or sent anywhere.</string>
+    <key>NSAppleEventsUsageDescription</key><string>LyricFloat reads what Spotify is playing to show synced lyrics, and uses the play/skip buttons.</string>
+</dict>
+</plist>

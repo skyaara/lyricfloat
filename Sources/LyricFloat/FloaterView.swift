@@ -1,0 +1,1179 @@
+import SwiftUI
+
+// MARK: - Layout
+
+/// The floater picks a layout from its window shape:
+/// compact (thin strip, one line) · bar (art + line + next) · card (tall, scrolling lyrics).
+enum FloaterLayout: Equatable {
+    case compact, bar, card
+
+    init(_ size: CGSize) {
+        if size.height < 78 { self = .compact }
+        else if size.height >= 190 && size.width / size.height < 3.4 { self = .card }
+        else { self = .bar }
+    }
+
+    /// Design scale relative to the 600×112 bar the sizes were drawn at.
+    func scale(_ size: CGSize) -> CGFloat {
+        switch self {
+        case .compact: return min(1.0, max(0.62, size.height / 76))
+        case .bar: return min(1.8, max(0.75, size.height / 112))
+        case .card: return min(1.6, max(0.8, min(size.width / 420, size.height / 300)))
+        }
+    }
+}
+
+/// All spacing comes from one inset `p`, and corners are concentric (outer radius = art radius + p),
+/// so every layout and size has the same rhythm.
+struct Metrics {
+    var p: CGFloat           // edge inset, same on every side
+    var thumb: CGFloat       // artwork size
+    var thumbRadius: CGFloat
+    var outer: CGFloat       // window corner radius
+    var gap: CGFloat         // space between art and text
+    var control: CGFloat     // play/skip button diameter
+    var textInset: CGFloat   // extra inset where text meets a fully rounded end
+
+    init(_ layout: FloaterLayout, _ size: CGSize, _ s: CGFloat, fixedText: Bool = false) {
+        let h = size.height
+        switch layout {
+        case .compact:
+            p = max(6, (h * 0.14).rounded())
+            thumb = h - 2 * p
+            outer = h / 2
+            thumbRadius = max(4, outer - p)
+            gap = p
+            control = thumb - 6
+            textInset = max(p, (outer * 0.55).rounded())
+        case .bar:
+            if fixedText {
+                // Text is pinned, so let the artwork and insets follow the window height instead.
+                p = min(28, max(8, (h * 0.205).rounded()))
+                thumb = h - 2 * p
+            } else {
+                thumb = min((66 * s).rounded(), h - 16)
+                p = max(8, ((h - thumb) / 2).rounded())
+            }
+            thumbRadius = fixedText ? (thumb * 0.227).rounded() : 15 * s
+            outer = min(h / 2, thumbRadius + p)
+            gap = max(12, (p * 0.7).rounded())
+            control = min(34 * s, thumb - 8)
+            textInset = p
+        case .card:
+            p = (22 * s).rounded()
+            thumb = (56 * s).rounded()
+            thumbRadius = 13 * s
+            outer = thumbRadius + p
+            gap = (p * 0.65).rounded()
+            control = 34 * s
+            textInset = p
+        }
+        // Narrow windows: shrink the buttons so transport + close never cover more than 80% of the
+        // width (controlsWidth ≈ 4.43 × control + 4 + p).
+        let fit = ((size.width * 0.8 - 4 - p) / 4.43).rounded(.down)
+        if control > fit { control = max(16, fit) }
+    }
+
+    var controlPadding: CGFloat { 5 * control / 34 }
+    var controlsHeight: CGFloat { control + controlPadding * 2 }
+    /// The close (hide) button that sits after the transport capsule.
+    var closeSize: CGFloat { (controlsHeight * 0.74).rounded() }
+    var closeGap: CGFloat { max(4, (6 * control / 34).rounded()) }
+    /// Horizontal space the hover controls take, including their trailing inset.
+    var controlsWidth: CGFloat { control * 3 + 4 + controlPadding * 2 + closeGap + closeSize + p }
+}
+
+/// Helvetica Neue faces, by PostScript name. Fixed sizes so text renders at exact point sizes.
+enum Helvetica: String {
+    case light = "HelveticaNeue-Light"
+    case regular = "HelveticaNeue"
+    case medium = "HelveticaNeue-Medium"
+    case bold = "HelveticaNeue-Bold"
+}
+
+extension Font {
+    static func helvetica(_ size: CGFloat, _ face: Helvetica = .regular) -> Font {
+        .custom(face.rawValue, fixedSize: size)
+    }
+}
+
+private struct UIScaleKey: EnvironmentKey { static let defaultValue: CGFloat = 1 }
+private struct MetricsKey: EnvironmentKey { static let defaultValue = Metrics(.bar, FloaterView.baseSize, 1) }
+extension EnvironmentValues {
+    var ui: CGFloat {
+        get { self[UIScaleKey.self] }
+        set { self[UIScaleKey.self] = newValue }
+    }
+    var metrics: Metrics {
+        get { self[MetricsKey.self] }
+        set { self[MetricsKey.self] = newValue }
+    }
+
+}
+
+struct FloaterView: View {
+    @ObservedObject var model: PlayerModel
+
+    /// Text scale. Fixed sizes are used as-is. "Scale with Window" makes the current song's longest
+    /// line fill the available width, limited by what the height can hold (one consistent size per
+    /// song, so lines are never individually squeezed). The card keeps its own proportional scale.
+    @MainActor
+    static func textScale(model: PlayerModel, layout: FloaterLayout, size: CGSize) -> CGFloat {
+        if let fixed = model.textSize.fixedScale { return fixed }
+        if layout == .card { return layout.scale(size) }
+        let base = Metrics(layout, size, 1, fixedText: true)
+        let showThumb = layout != .compact || size.width >= 340
+        let textWidth = size.width - (showThumb ? base.p + base.thumb + base.gap : base.textInset) - base.textInset
+        var widest: CGFloat = 420                                   // messages / no-lyrics songs
+        if case .synced(let lines, _) = model.lyrics, let id = model.track?.id {
+            widest = LineMeasure.widest(lines, song: id, size: 24)   // at scale 1
+        }
+        let fitWidth = textWidth / max(widest, 1)
+        let room = size.height - 2 * base.p
+        let fitHeight = layout == .compact ? room / 30 : room / 54  // one line, or line + next line
+        return min(2.6, max(0.6, min(fitWidth, fitHeight)))
+    }
+    /// Shortest time between lyric redraws. Redrawing at a 120 or 144 Hz display's full rate
+    /// costs twice the CPU for no visible gain on a slow sweep, so every second refresh is used
+    /// there: 60 fps on 60 and 120 Hz displays, 72 fps on 144 Hz.
+    static let frameInterval = 1.0 / 75
+    static let baseSize = CGSize(width: 600, height: 92)
+    static let minSize = CGSize(width: 260, height: 36)
+    static let maxSize = CGSize(width: 2000, height: 1400)
+
+    var body: some View {
+        GeometryReader { geo in
+            let layout = FloaterLayout(geo.size)
+            let s = Self.textScale(model: model, layout: layout, size: geo.size)
+            // Bar layouts: the cover always follows the window height; only the text uses `s`.
+            let m = Metrics(layout, geo.size, s, fixedText: true)
+            let shape = RoundedRectangle(cornerRadius: m.outer, style: .continuous)
+            ZStack {
+                BackgroundLayer(model: model)
+
+                switch layout {
+                case .compact, .bar:
+                    BarLayout(model: model, compact: layout == .compact, size: geo.size)
+                case .card:
+                    CardLayout(model: model, size: geo.size)
+                }
+
+                HoverControls(model: model, layout: layout)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(colors: [.white.opacity(0.32), .white.opacity(0.06), .white.opacity(0.12)],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1)
+            )
+            .contentShape(shape)
+            .gesture(WindowDragGesture())
+            .environment(\.ui, s)
+            .environment(\.metrics, m)
+        }
+        // Nearly invisible fill so the rounded-off corners still catch clicks for resizing.
+        .background(Color.white.opacity(0.004))
+        // Dev probe: an always-running TimelineView, to test whether SwiftUI's frame clock keeps
+        // ticking while a menu is open. Only present with LYRICFLOAT_PROBE=1.
+        .background {
+            if ProcessInfo.processInfo.environment["LYRICFLOAT_PROBE"] == "1" {
+                TimelineView(.animation) { ctx in
+                    let _ = model.noteProbe(ctx.date)
+                    Color.clear
+                }
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+}
+
+/// Fades content out on the trailing side while the hover controls are showing.
+private struct HoverFade: ViewModifier {
+    let hovering: Bool
+    let width: CGFloat
+    let reserved: CGFloat
+    let feather: CGFloat
+
+    func body(content: Content) -> some View {
+        let end = max(0, 1 - reserved / max(width, 1))
+        let start = max(0, end - feather / max(width, 1))
+        content.mask(
+            LinearGradient(stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: hovering ? start : 1),
+                .init(color: .black.opacity(hovering ? 0 : 1), location: hovering ? end : 1),
+            ], startPoint: .leading, endPoint: .trailing)
+            .animation(.easeOut(duration: 0.25), value: hovering)
+        )
+    }
+}
+
+// MARK: - What to show
+
+private enum FloaterContent {
+    case message(StatusMessage)
+    case synced([LyricLine])
+    case noLyrics(TrackInfo, reason: String)
+
+    @MainActor init(_ model: PlayerModel) {
+        if let t = model.track, model.state != .notRunning, !model.needsPermission {
+            switch model.lyrics {
+            case .synced(let lines, _): self = .synced(lines); return
+            case .notFound: self = .noLyrics(t, reason: "No lyrics"); return
+            case .instrumental: self = .noLyrics(t, reason: "Instrumental"); return
+            case .plain: self = .noLyrics(t, reason: "Lyrics aren’t synced"); return
+            case .failed: self = .noLyrics(t, reason: "Lyrics offline"); return
+            case .loading, .idle: break
+            }
+        }
+        self = .message(StatusMessage(model)!)
+    }
+}
+
+/// Width of a song's longest lyric line at a given size, measured once per song and size.
+/// Used as the content width so a wide window centres the song's real text, and the block
+/// stays the same width for the whole song (the cover doesn't shift as lines change).
+@MainActor
+enum LineMeasure {
+    private static var cache: [String: CGFloat] = [:]
+
+    static func widest(_ lines: [LyricLine], song: String, size: CGFloat) -> CGFloat {
+        let key = "\(song)|\(size)"
+        if let hit = cache[key] { return hit }
+        let font = NSFont(name: Helvetica.medium.rawValue, size: size) ?? .systemFont(ofSize: size, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .kern: -size / 120]   // matches .tracking(-0.2 * s)
+        var widest: CGFloat = 0
+        for line in lines where !line.text.isEmpty {
+            widest = max(widest, (line.text as NSString).size(withAttributes: attrs).width)
+        }
+        if cache.count > 64 { cache.removeAll() }
+        let width = ceil(widest) + 8
+        cache[key] = width
+        return width
+    }
+
+    private static var last: (text: String, size: CGFloat, width: CGFloat)?
+
+    /// Natural width of one line at a size. Asked for every frame (long-line following), so the
+    /// last answer is kept: the line and size only change a few times a minute.
+    static func width(_ text: String, size: CGFloat) -> CGFloat {
+        if let last, last.size == size, last.text == text { return last.width }
+        let font = NSFont(name: Helvetica.medium.rawValue, size: size) ?? .systemFont(ofSize: size, weight: .medium)
+        let width = ceil((text as NSString).size(withAttributes: [.font: font, .kern: -size / 120]).width) + 2
+        last = (text, size, width)
+        return width
+    }
+}
+
+private func clock(_ t: Double) -> String {
+    let s = max(0, Int(t.rounded()))
+    return String(format: "%d:%02d", s / 60, s % 60)
+}
+
+// MARK: - Bar / compact
+
+private struct BarLayout: View {
+    @ObservedObject var model: PlayerModel
+    let compact: Bool
+    let size: CGSize
+    @Environment(\.ui) private var s
+    @Environment(\.metrics) private var m
+
+    /// Content width: the current song's longest line, so the block centres on real text.
+    private var textColumnWidth: CGFloat {
+        if case .synced(let lines, _) = model.lyrics, let id = model.track?.id {
+            return max(260 * s, LineMeasure.widest(lines, song: id, size: 24 * s))
+        }
+        return 520 * s
+    }
+
+    var body: some View {
+        let showThumb = !compact || size.width >= 340
+        HStack(spacing: m.gap) {
+            if showThumb {
+                Thumb(art: model.art?.image, playing: model.state == .playing, size: m.thumb, radius: m.thumbRadius)
+            }
+            Group {
+                switch FloaterContent(model) {
+                case .message(let msg):
+                    Message(title: msg.title, subtitle: compact ? nil : msg.subtitle, shimmer: msg.shimmer)
+                case .synced(let lines):
+                    BarLyrics(lines: lines, model: model, showNext: !compact)
+                case .noLyrics(let t, let reason):
+                    NoLyricsBar(model: model, track: t, reason: reason, compact: compact)
+                }
+            }
+            .opacity(model.state == .paused ? 0.6 : 1)
+            // A readable maximum line width. Past it, the art + text block centres in the window
+            // (fixed width, so the cover doesn't shift as lines change length).
+            .frame(maxWidth: textColumnWidth, alignment: .leading)
+        }
+        .padding(.leading, showThumb ? m.p : m.textInset)
+        .padding(.trailing, m.textInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)   // mask must cover the art's shadow too
+        .modifier(HoverFade(hovering: model.hovering, width: size.width,
+                            reserved: m.controlsWidth + m.gap / 2, feather: 50 * s))
+    }
+}
+
+private struct BarLyrics: View {
+    let lines: [LyricLine]
+    @ObservedObject var model: PlayerModel
+    let showNext: Bool
+    @Environment(\.ui) private var s
+
+    @Environment(\.metrics) private var m
+
+    var body: some View {
+        // A sung line animates itself (see SweepLine) and the model's lyricStep redraws this view
+        // when the line changes, so only instrumental breaks, with their dots and beat bars,
+        // are redrawn every frame.
+        let now = Date()
+        let duration = model.track?.duration ?? 0
+        let live = model.state == .playing
+            && lines.frame(at: model.position(at: now), trackDuration: duration, lead: PlayerModel.lineLead).isGap
+        TimelineView(.animation(minimumInterval: FloaterView.frameInterval, paused: !live)) { ctx in
+            // A timeline that was paused still holds its last date; never go back to it.
+            let date = live ? max(ctx.date, now) : now
+            let _ = model.noteFrame(date)
+            let f = lines.frame(at: model.position(at: date), trackDuration: duration, lead: PlayerModel.lineLead)
+            let _ = model.noteDrawn(f.id)
+            let levels = AudioBeat.shared.levels()
+            let showBeats = BeatGate.open(f, levels: levels, enabled: model.beats)
+
+            ZStack(alignment: .leading) {
+                if showBeats {
+                    // Instrumental break: the bars take over the whole text area.
+                    BeatBars(levels: levels, barWidth: max(2, 2.5 * s), spacing: max(2.5, 3.5 * s))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: m.thumb)
+                        .mask(LinearGradient(stops: [.init(color: .black, location: 0),
+                                                     .init(color: .black, location: 0.82),
+                                                     .init(color: .clear, location: 1)],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .transition(.beatExpand)
+                } else {
+                VStack(alignment: .leading, spacing: 6 * s) {
+                    ZStack(alignment: .leading) {
+                        Group {
+                            if f.isGap {
+                                GapDots(progress: f.gapProgress, accent: model.accent)
+                            } else {
+                                SweepLine(text: f.text, lineIndex: f.lineIndex, lines: lines, model: model,
+                                          clock: model.clock, playing: model.state == .playing,
+                                          karaoke: model.karaoke)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 24 * s * 1.35)
+                                    .allowsHitTesting(false)
+                                    .accessibilityElement()
+                                    .accessibilityLabel(f.text)
+                            }
+                        }
+                        .id(f.id)
+                        .transition(.lyricSwap)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 32 * s, alignment: .leading)
+
+                    if showNext {
+                        Group {
+                            if model.hovering, let t = model.track {
+                                Text("\(t.name) · \(t.artist)")
+                                    .font(.helvetica(14 * s, .regular))
+                                    .foregroundStyle(.white.opacity(0.42))
+                            } else {
+                                Text(f.next ?? " ")
+                                    .font(.helvetica(14 * s, .regular))
+                                    .foregroundStyle(.white.opacity(0.42))
+                            }
+                        }
+                        .lineLimit(1)
+                        .id("next-\(f.id)-\(model.hovering)")
+                        .transition(.opacity)
+                    }
+                }
+                    .animation(.smooth(duration: 0.38), value: f.id)
+                    .animation(.easeOut(duration: 0.2), value: model.hovering)
+                    .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: m.thumb)
+            .animation(.smooth(duration: 0.55), value: showBeats)
+        }
+    }
+}
+
+/// A song with nothing to sing along to: progress, time left, and a Skip button.
+private struct NoLyricsBar: View {
+    @ObservedObject var model: PlayerModel
+    let track: TrackInfo
+    let reason: String
+    let compact: Bool
+    @Environment(\.ui) private var s
+    @Environment(\.metrics) private var m
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
+            let left = model.remaining(at: ctx.date)
+            let progress = track.duration > 0 ? 1 - left / track.duration : 0
+
+            HStack(spacing: m.gap) {
+                VStack(alignment: .leading, spacing: 5 * s) {
+                    if compact {
+                        (Text(track.name).foregroundStyle(.white)
+                         + Text("  \(reason)").foregroundStyle(.white.opacity(0.5)))
+                            .font(.helvetica(16 * s, .medium))
+                            .lineLimit(1)
+                    } else {
+                        Text(track.name)
+                            .font(.helvetica(20 * s, .medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        HStack(spacing: 8 * s) {
+                            LiveBeat(model: model, barWidth: 1.75 * s, spacing: 2 * s)
+                                .frame(width: 64 * s, height: 13 * s)
+                            Text("\(track.artist) · \(reason) · \(clock(left)) left")
+                                .font(.helvetica(13 * s, .regular))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .lineLimit(1)
+                        }
+                        ProgressLine(progress: progress)
+                            .frame(height: 3 * s)
+                            .padding(.top, 2 * s)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if !model.hovering {
+                    SkipChip(model: model, small: compact)
+                        .transition(.opacity)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Card
+
+private struct CardLayout: View {
+    @ObservedObject var model: PlayerModel
+    let size: CGSize
+    @Environment(\.ui) private var s
+    @Environment(\.metrics) private var m
+
+    private var contentWidth: CGFloat {
+        if case .synced(let lines, _) = model.lyrics, let id = model.track?.id {
+            return max(340 * s, LineMeasure.widest(lines, song: id, size: 22 * s))
+        }
+        return 520 * s
+    }
+
+    var body: some View {
+        // Column width: full width, up to a readable maximum; wider cards centre the column.
+        let column = min(size.width - 2 * m.p, contentWidth)
+        // How far the hover controls (pinned to the window's right edge) reach into the header.
+        let headerRight = (size.width + column) / 2 + m.p
+        let overlap = max(0, headerRight - (size.width - m.controlsWidth - m.gap / 2))
+        VStack(alignment: .leading, spacing: (m.p * 0.8).rounded()) {
+            header
+                // Pad out before masking so the artwork's shadow isn't clipped.
+                .padding(m.p)
+                .modifier(HoverFade(hovering: model.hovering, width: column + 2 * m.p,
+                                    reserved: overlap, feather: 40 * s))
+                .padding(-m.p)
+
+            Group {
+                switch FloaterContent(model) {
+                case .message(let msg):
+                    if model.track != nil {
+                        Text(msg.subtitle)
+                            .font(.helvetica(18 * s, .regular))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else {
+                        Message(title: msg.title, subtitle: msg.subtitle, shimmer: msg.shimmer)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
+                case .synced(let lines):
+                    GeometryReader { g in
+                        CardLyrics(lines: lines, model: model, width: g.size.width, height: g.size.height)
+                    }
+                case .noLyrics(let t, let reason):
+                    NoLyricsCard(model: model, track: t, reason: reason)
+                }
+            }
+            .opacity(model.state == .paused ? 0.6 : 1)
+        }
+        .frame(width: column)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .padding(.vertical, m.p)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var header: some View {
+        HStack(spacing: m.gap) {
+            Thumb(art: model.art?.image, playing: model.state == .playing, size: m.thumb, radius: m.thumbRadius)
+            VStack(alignment: .leading, spacing: 3 * s) {
+                Text(model.track?.name ?? "LyricFloat")
+                    .font(.helvetica(17 * s, .medium))
+                    .foregroundStyle(.white)
+                Text(model.track?.artist ?? "Spotify")
+                    .font(.helvetica(13 * s, .regular))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct NoLyricsCard: View {
+    @ObservedObject var model: PlayerModel
+    let track: TrackInfo
+    let reason: String
+    @Environment(\.ui) private var s
+    @Environment(\.metrics) private var m
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
+            let left = model.remaining(at: ctx.date)
+            let elapsed = max(0, track.duration - left)
+            VStack(alignment: .leading, spacing: 10 * s) {
+                Text(reason)
+                    .font(.helvetica(22 * s, .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                ProgressLine(progress: track.duration > 0 ? elapsed / track.duration : 0)
+                    .frame(height: 4 * s)
+                HStack {
+                    Text(clock(elapsed))
+                    Spacer()
+                    Text("-\(clock(left))")
+                }
+                .font(.helvetica(12 * s, .regular).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.5))
+
+                LiveBeat(model: model, barWidth: 3 * s, spacing: 4 * s)
+                    .frame(maxWidth: .infinity, maxHeight: 150 * s)
+                    .frame(maxHeight: .infinity)
+
+                HStack { Spacer(); SkipChip(model: model, small: false) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+}
+
+/// Apple Music-style list: sung lines above, current line lit, upcoming lines below.
+private struct CardLyrics: View {
+    let lines: [LyricLine]
+    @ObservedObject var model: PlayerModel
+    let width: CGFloat
+    let height: CGFloat
+    @Environment(\.ui) private var s
+
+    private enum Kind { case past, current, future, dots }
+    private struct Row: Identifiable {
+        let id: String
+        let index: Int       // the line's place in `lines` (-1 for the dots)
+        let text: String
+        let kind: Kind
+        let distance: Int
+    }
+
+    var body: some View {
+        let sung = lines.filter { !$0.text.isEmpty }
+        let rowHeight = 22 * s * 1.35 + 14 * s
+        // Fixed-size fades (not a % of the height) so the first line always sits fully clear of the top one.
+        let topFade = 14 * s
+        let bottomFade = min(height * 0.3, 70 * s)
+        // Over-provision a little: extra lines just run under the bottom fade.
+        let count = max(3, Int((height - topFade) / rowHeight) + 2)
+        let before = max(1, Int(Double(count) * 0.28))
+        let after = max(1, count - before - 1)
+
+        // As in the bar: only instrumental breaks are redrawn every frame.
+        let now = Date()
+        let duration = model.track?.duration ?? 0
+        let live = model.state == .playing
+            && lines.frame(at: model.position(at: now), trackDuration: duration, lead: PlayerModel.lineLead).isGap
+        TimelineView(.animation(minimumInterval: FloaterView.frameInterval, paused: !live)) { ctx in
+            let date = live ? max(ctx.date, now) : now
+            let _ = model.noteFrame(date)
+            let f = lines.frame(at: model.position(at: date), trackDuration: duration, lead: PlayerModel.lineLead)
+            let _ = model.noteDrawn(f.id)
+            let rows = Self.rows(sung: sung, frame: f, before: before, after: after)
+
+            VStack(alignment: .leading, spacing: 14 * s) {
+                ForEach(rows) { row in
+                    rowView(row, frame: f)
+                        .transition(.opacity)
+                }
+            }
+            .padding(.top, topFade)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .animation(.smooth(duration: 0.5), value: f.id)
+        }
+        .mask(
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: min(0.3, topFade / max(height, 1))),
+                .init(color: .black, location: max(0.5, 1 - bottomFade / max(height, 1))),
+                .init(color: .clear, location: 1),
+            ], startPoint: .top, endPoint: .bottom)
+        )
+    }
+
+    @ViewBuilder
+    private func rowView(_ row: Row, frame f: LyricFrame) -> some View {
+        let font = Font.helvetica(22 * s, .medium)
+        switch row.kind {
+        case .dots:
+            let levels = AudioBeat.shared.levels()
+            if BeatGate.open(f, levels: levels, enabled: model.beats) {
+                BeatBars(levels: levels, barWidth: max(2, 3 * s), spacing: max(2.5, 4 * s))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 22 * s * 1.35 * 2)   // two lines of text tall, whatever the window size
+                    .transition(.beatExpand)
+            } else {
+                GapDots(progress: f.gapProgress, accent: model.accent)
+            }
+        case .current:
+            // Karaoke sweep when the line fits on one row, otherwise light the whole line.
+            if LineMeasure.width(row.text, size: 22 * s) <= width {
+                // The hidden Text gives the row exactly the size its neighbours have.
+                Text(row.text)
+                    .font(font)
+                    .tracking(-0.2 * s)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .hidden()
+                    .overlay(alignment: .leading) {
+                        SweepLine(text: row.text, lineIndex: row.index, lines: lines, model: model,
+                                  clock: model.clock, playing: model.state == .playing,
+                                  karaoke: model.karaoke, size: 22, follows: false)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityElement()
+                    .accessibilityLabel(row.text)
+            } else {
+                Text(row.text)
+                    .font(font)
+                    .tracking(-0.2 * s)
+                    .foregroundStyle(.white)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case .past, .future:
+            Text(row.text)
+                .font(font)
+                .tracking(-0.2 * s)
+                .foregroundStyle(.white.opacity(row.kind == .past ? 0.3 : max(0.22, 0.5 - 0.07 * Double(row.distance))))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private static func rows(sung: [LyricLine], frame f: LyricFrame, before: Int, after: Int) -> [Row] {
+        // Number of sung lines that have started.
+        let started = sung.firstIndex { $0.index > f.lineIndex } ?? sung.count
+        var rows: [Row] = []
+        func line(_ i: Int, _ kind: Kind, _ d: Int) -> Row {
+            Row(id: "l\(sung[i].index)", index: sung[i].index, text: sung[i].text, kind: kind, distance: d)
+        }
+
+        if f.isGap {
+            for i in max(0, started - before)..<started { rows.append(line(i, .past, started - i)) }
+            rows.append(Row(id: "dots-\(f.id)", index: -1, text: "", kind: .dots, distance: 0))
+            for i in started..<min(sung.count, started + after) { rows.append(line(i, .future, i - started + 1)) }
+        } else {
+            let cur = max(0, started - 1)
+            for i in max(0, cur - before)..<cur { rows.append(line(i, .past, cur - i)) }
+            if cur < sung.count { rows.append(line(cur, .current, 0)) }
+            for i in (cur + 1)..<max(cur + 1, min(sung.count, cur + 1 + after)) { rows.append(line(i, .future, i - cur)) }
+        }
+        return rows
+    }
+}
+
+// MARK: - Skip / progress
+
+private struct SkipChip: View {
+    @ObservedObject var model: PlayerModel
+    let small: Bool
+    @Environment(\.ui) private var s
+    @State private var hover = false
+
+    var body: some View {
+        let k: CGFloat = small ? 0.85 : 1
+        Button { model.command(.next) } label: {
+            HStack(spacing: 4 * s * k) {
+                Text("Skip").font(.helvetica(12 * s * k, .medium))
+                Image(systemName: "forward.fill").font(.system(size: 10 * s * k, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12 * s * k)
+            .padding(.vertical, 7 * s * k)
+            .background(.white.opacity(hover ? 0.24 : 0.14), in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.15), lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+    }
+}
+
+private struct ProgressLine: View {
+    let progress: Double
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.15))
+                Capsule().fill(.white.opacity(0.85))
+                    .frame(width: max(g.size.height, g.size.width * progress.clamped))
+            }
+        }
+        .animation(.linear(duration: 0.5), value: progress)
+    }
+}
+
+// MARK: - Status text
+
+@MainActor
+private struct StatusMessage {
+    let title: String
+    let subtitle: String
+    var shimmer = false
+
+    /// nil when synced lyrics are ready to show.
+    init?(_ model: PlayerModel) {
+        if model.needsPermission {
+            title = "Let LyricFloat see Spotify"; subtitle = "System Settings › Privacy & Security › Automation"
+        } else if model.state == .notRunning {
+            title = "Spotify isn’t open"; subtitle = "Lyrics show up as soon as something plays"
+        } else if let t = model.track {
+            title = t.name
+            switch model.lyrics {
+            case .synced: return nil
+            case .loading, .idle: subtitle = "Finding lyrics…"; shimmer = true
+            case .instrumental: subtitle = "\(t.artist) · Instrumental"
+            case .plain: subtitle = "\(t.artist) · lyrics aren’t time-synced"
+            case .notFound: subtitle = "\(t.artist) · no lyrics found"
+            case .failed: subtitle = "Couldn’t reach the lyrics service"
+            }
+        } else {
+            title = "Nothing playing"; subtitle = "Press play in Spotify"
+        }
+    }
+}
+
+// MARK: - Background
+
+private struct BackgroundLayer: View {
+    @ObservedObject var model: PlayerModel
+
+    var body: some View {
+        ZStack {
+            if model.style == .glass {
+                VisualEffectBlur()
+                model.accent.opacity(0.10)
+                LinearGradient(colors: [.black.opacity(0.10), .black.opacity(0.30)], startPoint: .leading, endPoint: .trailing)
+            } else {
+                Color.black
+                model.accent.opacity(0.35)
+                DriftingArt(image: model.art?.blurred)
+                // Keep text legible: darken more when the cover is bright.
+                let light = model.art?.brightness ?? 0.3
+                Color.black.opacity(0.12 + 0.45 * light)
+                LinearGradient(colors: [.black.opacity(0.18), .black.opacity(0.40)], startPoint: .leading, endPoint: .trailing)
+                // Sheen in the cover's own colour: a white one turned dark covers flat grey.
+                RadialGradient(colors: [model.accent.opacity(0.22), .clear], center: .topLeading, startRadius: 0, endRadius: 260)
+            }
+        }
+    }
+}
+
+/// Blurred cover that slowly drifts. Animated by Core Animation in the render server,
+/// so it costs the app nothing per frame (a SwiftUI repeatForever re-renders every frame).
+private struct DriftingArt: NSViewRepresentable {
+    let image: NSImage?
+    var animate = true
+
+    final class View: NSView {
+        let art = CALayer()
+        var current: NSImage?
+        var animate = true {
+            didSet {
+                guard animate != oldValue else { return }
+                if animate { startDrift() } else { art.removeAnimation(forKey: "drift") }
+            }
+        }
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.masksToBounds = true
+            art.contentsGravity = .resizeAspectFill
+            art.opacity = 0
+            layer?.addSublayer(art)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        // AppKit doesn't call layout() for a leaf view like this one, so size the art layer
+        // whenever the frame changes (and when it joins a window).
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            layoutArt()
+        }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            layoutArt()
+        }
+        override func layout() {
+            super.layout()
+            layoutArt()
+        }
+
+        private func layoutArt() {
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            let side = max(bounds.width, bounds.height) * 1.2
+            art.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            art.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            CATransaction.commit()
+            if animate, art.animation(forKey: "drift") == nil { startDrift() }
+        }
+
+        func set(_ image: NSImage?) {
+            guard image !== current else { return }
+            current = image
+            let fade = CABasicAnimation(keyPath: "contents")
+            fade.duration = 0.8
+            art.add(fade, forKey: "fade")
+            art.contents = image
+            let o = CABasicAnimation(keyPath: "opacity")
+            o.fromValue = art.presentation()?.opacity ?? art.opacity
+            o.duration = 0.8
+            art.opacity = image == nil ? 0 : 1
+            art.add(o, forKey: "opacity")
+        }
+
+        private func startDrift() {
+            let from = CATransform3DRotate(CATransform3DMakeScale(1.05, 1.05, 1), -0.17, 0, 0, 1)
+            var to = CATransform3DRotate(CATransform3DMakeScale(1.35, 1.35, 1), 0.24, 0, 0, 1)
+            to = CATransform3DTranslate(to, 50, -10, 0)
+            let a = CABasicAnimation(keyPath: "transform")
+            // Core Animation needs transforms boxed as NSValue; a bare Swift struct is silently ignored.
+            a.fromValue = NSValue(caTransform3D: from)
+            a.toValue = NSValue(caTransform3D: to)
+            a.duration = 14
+            a.autoreverses = true
+            a.repeatCount = .infinity
+            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            a.isRemovedOnCompletion = false
+            art.add(a, forKey: "drift")
+        }
+    }
+
+    func makeNSView(context: Context) -> View { View() }
+    func updateNSView(_ v: View, context: Context) {
+        v.animate = animate
+        v.set(image)
+    }
+}
+
+private struct VisualEffectBlur: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .hudWindow
+        v.blendingMode = .behindWindow
+        v.state = .active
+        return v
+    }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+// MARK: - Pieces
+
+private struct Thumb: View {
+    let art: NSImage?
+    let playing: Bool
+    let size: CGFloat
+    var radius: CGFloat? = nil
+
+    var body: some View {
+        let radius = self.radius ?? size * 0.23
+        ZStack {
+            if let art {
+                Image(nsImage: art).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
+                    .transition(.opacity)
+            } else {
+                Color.white.opacity(0.08)
+                Image(systemName: "music.note")
+                    .font(.system(size: size * 0.33, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+        // A tight shadow: a wide one spread over the window's end and read as a dark frame.
+        .shadow(color: .black.opacity(0.3), radius: min(6, size * 0.05), y: min(2, size * 0.02))
+        .scaleEffect(playing ? 1 : 0.86)
+        .animation(.smooth(duration: 0.45), value: playing)
+    }
+}
+
+/// When an instrumental break should switch from the dots to the full beat visualizer:
+/// real audio is arriving, the break is long enough to be worth it, and it isn't about to end
+/// (the bars fold away a moment early so the next line has time to appear).
+enum BeatGate {
+    static func open(_ f: LyricFrame, levels: AudioBeat.Levels, enabled: Bool) -> Bool {
+        enabled && f.isGap && levels.hasSignal && f.gapLength >= 3 && f.gapRemaining > 0.7
+    }
+}
+
+private struct Expand: ViewModifier {
+    let sx: CGFloat
+    let sy: CGFloat
+    let opacity: Double
+    func body(content: Content) -> some View {
+        content.scaleEffect(x: sx, y: sy, anchor: .leading).opacity(opacity)
+    }
+}
+
+extension AnyTransition {
+    /// Bars grow out from the start of the line, sideways and up/down, then fold back.
+    static var beatExpand: AnyTransition {
+        .asymmetric(
+            insertion: .modifier(active: Expand(sx: 0.08, sy: 0.15, opacity: 0), identity: Expand(sx: 1, sy: 1, opacity: 1)),
+            removal: .modifier(active: Expand(sx: 1, sy: 0.1, opacity: 0), identity: Expand(sx: 1, sy: 1, opacity: 1))
+        )
+    }
+}
+
+/// Bars that redraw every frame while playing (for places without their own timeline).
+private struct LiveBeat: View {
+    @ObservedObject var model: PlayerModel
+    let barWidth: CGFloat
+    let spacing: CGFloat
+
+    var body: some View {
+        if model.beats {
+            TimelineView(.animation(minimumInterval: FloaterView.frameInterval, paused: model.state != .playing)) { _ in
+                let levels = AudioBeat.shared.levels()
+                BeatBars(levels: levels.hasSignal ? levels : AudioBeat.Levels(), barWidth: barWidth, spacing: spacing)
+            }
+        }
+    }
+}
+
+/// Frequency bars, lows on the left, drawn in one Canvas pass so they stay crisp and cheap.
+/// Bars grow from the centre line and kick a little taller on each detected beat.
+private struct BeatBars: View {
+    let levels: AudioBeat.Levels
+    let barWidth: CGFloat
+    let spacing: CGFloat
+    var kick = true
+
+    var body: some View {
+        Canvas { ctx, size in
+            let count = max(4, Int((size.width + spacing) / (barWidth + spacing)))
+            let bands = levels.bands
+            let last = Float(bands.count - 1)
+            let kick = 1 + (self.kick ? 0.18 : 0) * CGFloat(levels.beat)
+            for i in 0..<count {
+                let t = Float(i) / Float(max(1, count - 1))
+                let fb = t * last
+                let b0 = Int(fb), b1 = min(b0 + 1, bands.count - 1)
+                let v = CGFloat(bands[b0] + (bands[b1] - bands[b0]) * (fb - Float(b0)))
+                let h = min(size.height, max(barWidth, size.height * (0.1 + 0.9 * v) * kick))
+                let rect = CGRect(x: CGFloat(i) * (barWidth + spacing), y: (size.height - h) / 2,
+                                  width: barWidth, height: h)
+                ctx.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2),
+                         with: .color(.white.opacity(0.32 + 0.68 * Double(v))))
+            }
+        }
+    }
+}
+
+/// Instrumental break: three dots that fill and breathe.
+private struct GapDots: View {
+    let progress: Double
+    let accent: Color
+    @Environment(\.ui) private var s
+
+    var body: some View {
+        let breath = 1 + 0.08 * sin(progress * .pi * 10)
+        HStack(spacing: 9 * s) {
+            ForEach(0..<3, id: \.self) { i in
+                let fill = (progress * 3 - Double(i)).clamped
+                Circle()
+                    .fill(.white.opacity(0.25 + 0.75 * fill))
+                    .frame(width: 10 * s, height: 10 * s)
+                    .scaleEffect(0.8 + 0.3 * fill)
+                    .shadow(color: accent.opacity(fill * 0.9), radius: 6 * s)
+            }
+        }
+        .scaleEffect(breath, anchor: .leading)
+        .frame(height: 32 * s)
+    }
+}
+
+private struct Message: View {
+    let title: String
+    let subtitle: String?
+    var shimmer = false
+    @State private var pulse = false
+    @Environment(\.ui) private var s
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5 * s) {
+            Text(title)
+                .font(.helvetica(20 * s, .medium))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.helvetica(13 * s, .regular))
+                    .foregroundStyle(.white.opacity(shimmer && pulse ? 0.3 : 0.55))
+                    .lineLimit(1)
+            }
+        }
+        .onAppear {
+            if shimmer { withAnimation(.easeInOut(duration: 0.8).repeatForever()) { pulse = true } }
+        }
+    }
+}
+
+// MARK: - Controls
+
+private struct HoverControls: View {
+    @ObservedObject var model: PlayerModel
+    let layout: FloaterLayout
+    @Environment(\.ui) private var s
+    @Environment(\.metrics) private var m
+
+    var body: some View {
+        let k = m.control / 34
+        let transport = HStack(spacing: 2) {
+            ControlButton(symbol: "backward.fill", size: 13 * k, diameter: m.control, label: "Previous track") {
+                model.command(.previous)
+            }
+            ControlButton(symbol: model.state == .playing ? "pause.fill" : "play.fill", size: 17 * k, diameter: m.control,
+                          label: model.state == .playing ? "Pause" : "Play") {
+                model.command(.playPause)
+            }
+            ControlButton(symbol: "forward.fill", size: 13 * k, diameter: m.control, label: "Next track") {
+                model.command(.next)
+            }
+        }
+        .padding(m.controlPadding)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.15), lineWidth: 0.5))
+        // Spotify closed: nothing to play, but the window can still be closed.
+        .opacity(model.state == .notRunning ? 0 : 1)
+        .allowsHitTesting(model.state != .notRunning)
+
+        let controls = HStack(spacing: m.closeGap) {
+            transport
+            CloseButton(diameter: m.closeSize) { model.close() }
+        }
+
+        Group {
+            if layout == .card {
+                // Vertically centred on the header artwork.
+                controls
+                    .padding(.top, m.p + (m.thumb - m.controlsHeight) / 2)
+                    .padding(.trailing, m.p)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            } else {
+                controls
+                    .padding(.trailing, layout == .compact ? m.p : m.p)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            }
+        }
+        .opacity(model.hovering ? 1 : 0)
+        .offset(x: model.hovering ? 0 : 8)
+        .allowsHitTesting(model.hovering)
+        .animation(.smooth(duration: 0.3), value: model.hovering)
+    }
+}
+
+private struct ControlButton: View {
+    let symbol: String
+    let size: CGFloat
+    let diameter: CGFloat
+    var label: String = ""
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .semibold))
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(.white)
+                .frame(width: diameter, height: diameter)
+                .background(Circle().fill(.white.opacity(hover ? 0.16 : 0)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .onHover { hover = $0 }
+    }
+}
+
+/// Hides the floater (same as ⌥⌘L or Hide Lyrics in the menu bar; either brings it back).
+/// Its own small glass circle, apart from the transport, so it's never hit by mistake.
+private struct CloseButton: View {
+    let diameter: CGFloat
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: diameter * 0.36, weight: .bold))
+                .foregroundStyle(.white.opacity(hover ? 1 : 0.8))
+                .frame(width: diameter, height: diameter)
+                .background(.ultraThinMaterial, in: Circle())
+                .background(Circle().fill(.white.opacity(hover ? 0.18 : 0)))
+                .overlay(Circle().strokeBorder(.white.opacity(0.15), lineWidth: 0.5))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("Hide lyrics. Press ⌥⌘L or use the menu bar icon to bring them back.")
+        .accessibilityLabel("Hide lyrics")
+        .onHover { hover = $0 }
+    }
+}
+
+// MARK: - Transitions
+
+private struct Lift: ViewModifier {
+    let y: CGFloat
+    let blur: CGFloat
+    let opacity: Double
+    let scale: CGFloat
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(scale, anchor: .leading)
+            .offset(y: y)
+            .blur(radius: blur)
+            .opacity(opacity)
+    }
+}
+
+extension AnyTransition {
+    static var lyricSwap: AnyTransition {
+        .asymmetric(
+            insertion: .modifier(active: Lift(y: 14, blur: 5, opacity: 0, scale: 0.96),
+                                 identity: Lift(y: 0, blur: 0, opacity: 1, scale: 1)),
+            removal: .modifier(active: Lift(y: -14, blur: 5, opacity: 0, scale: 0.97),
+                               identity: Lift(y: 0, blur: 0, opacity: 1, scale: 1))
+        )
+    }
+}
