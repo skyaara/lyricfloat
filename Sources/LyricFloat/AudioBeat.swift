@@ -82,7 +82,13 @@ final class AudioBeat: @unchecked Sendable {
     private var smoothed = [Float](repeating: 0, count: AudioBeat.bandCount)
     private var peakDB: Float = -40
     private var bandPeakDB = [Float](repeating: -40, count: AudioBeat.bandCount)
-    private var bassAverage: Float = 0
+    /// FFT bins of the kick drum's range, about 40-160 Hz.
+    private var lowBins = 1..<4
+    /// The low end's level over the last few hops (dB), oldest first, and its slower average.
+    private var lowHistory = [Float](repeating: -120, count: 4)
+    private var lowAverage: Float = -120
+    /// Kicks heard so far (for tests).
+    private(set) var kicks = 0
     private var beat: Float = 0
     private var beatTarget: Float = 0
     /// Seconds of audio analysed so far. Beat spacing is measured on this clock, not the wall
@@ -259,6 +265,7 @@ final class AudioBeat: @unchecked Sendable {
                 let i0 = min(half - 2, max(1, Int(f0 / binHz)))
                 return (i0, min(half - 1, max(i0 + 1, Int(f1 / binHz))))
             }
+            lowBins = max(1, Int(40 / binHz))..<max(2, Int(160 / binHz) + 1)
             bandBinsRate = sampleRate
         }
         for b in 0..<Self.bandCount {
@@ -273,7 +280,7 @@ final class AudioBeat: @unchecked Sendable {
         let maxDB = bandsDB.max() ?? -120
         peakDB = max(maxDB, peakDB - 14 * dt)          // falls 14 dB a second
         let range: Float = 30
-        let rise = Self.ease(dt, 0.012), fall = Self.ease(dt, 0.085)
+        let rise = Self.ease(dt, 0.008), fall = Self.ease(dt, 0.08)
         for b in 0..<Self.bandCount {
             bandPeakDB[b] = max(bandsDB[b], bandPeakDB[b] - 11 * dt)
             let ref = bandPeakDB[b] * 0.7 + peakDB * 0.3 + 2   // headroom so peaks land just under the top
@@ -282,15 +289,25 @@ final class AudioBeat: @unchecked Sendable {
             smoothed[b] += (shaped - smoothed[b]) * (shaped > smoothed[b] ? rise : fall)
         }
 
-        // Kick detection: bass energy spiking above its recent average.
-        let bass = (smoothed[0] + smoothed[1] + smoothed[2] + smoothed[3]) / 4
-        bassAverage += (bass - bassAverage) * Self.ease(dt, 0.13)
-        if bass > bassAverage * 1.35 + 0.05, audioTime - lastBeat > 0.22 {
+        // Kick detection on the raw low end, in dB so it works at any volume: its level jumping
+        // over ~20 ms (the attack), above its recent average, and not lost under a much louder
+        // spectrum. The bars' gain and smoothing would blunt the attack, so they aren't used here;
+        // with them, a song whose bass sat near the top of its range never registered a kick.
+        var low: Float = 0
+        for i in lowBins where i < half { low += mags[i] }
+        let lowDB = 10 * log10(low / Float(max(1, lowBins.count)) + 1e-12)
+        let jump = lowDB - lowHistory[0]
+        lowHistory.removeFirst()
+        lowHistory.append(lowDB)
+        lowAverage = lowAverage < -100 ? lowDB : lowAverage + (lowDB - lowAverage) * Self.ease(dt, 0.4)
+        if jump > 6, lowDB > lowAverage + 1, lowDB > peakDB - 30, audioTime - lastBeat > 0.2 {
             beatTarget = 1
             lastBeat = audioTime
+            kicks += 1
         }
-        // The pulse jumps within a few milliseconds of the kick and falls away over ~70 ms.
-        beatTarget *= exp(-dt / 0.07)
+        // The pulse jumps within a few milliseconds of the kick and falls away over ~110 ms,
+        // long enough to be seen on a 60 Hz display.
+        beatTarget *= exp(-dt / 0.11)
         beat += (beatTarget - beat) * Self.ease(dt, 0.006)
 
         lastLevel = min(1, rms * 6)
@@ -300,7 +317,9 @@ final class AudioBeat: @unchecked Sendable {
     }
 
     private func publish() {
-        let delay = outputDelay
+        // The analysis describes the middle of its window, about 10 ms older than the newest
+        // sample, so it is due that much sooner than the sound just tapped.
+        let delay = outputDelay - Double(fftSize / 2) / Double(sampleRate)
         let due = Date().addingTimeInterval(delay)
         let snapshot = Levels(bands: smoothed, beat: beat, level: lastLevel, updated: due,
                               lastLoud: lastLoud.addingTimeInterval(delay))

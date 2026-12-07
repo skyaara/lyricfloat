@@ -289,6 +289,20 @@ import Testing
         #expect(abs(f.gapRemaining - 20) < 1e-9)
     }
 
+    /// A short blank between sung lines keeps the line before it up: no dots flash in between.
+    @Test func shortBlankKeepsTheLine() {
+        let lines = [line(0, 0, "a"), line(1, 4, ""), line(2, 5.5, "b"), line(3, 20, ""), line(4, 21, "c")]
+        let f = lines.frame(at: 4.5, trackDuration: 60)
+        #expect(!f.isGap && f.id == 0 && f.text == "a" && f.progress == 1 && f.next == "b")
+        #expect(lines.frame(at: 5.6, trackDuration: 60).text == "b")
+        // A blank before any singing is still the intro.
+        let intro = [line(0, 0, ""), line(1, 2, "first")]
+        #expect(intro.frame(at: 1, trackDuration: 60).isGap)
+        // A long blank is still a break, and a breath doesn't hide the long silence before it.
+        #expect(lines.frame(at: 12, trackDuration: 60).isGap)
+        #expect(lines.frame(at: 20.5, trackDuration: 60).isGap)
+    }
+
     @Test func shortPauseIsNotABreak() {
         let lines = [line(0, 0, "x"), line(1, 9, "y")]
         #expect(!lines.frame(at: 8, trackDuration: 60).isGap)
@@ -336,7 +350,7 @@ extension LyricFrameTests {
         }
         let raw = [
             l(4, "first line of the song"), l(7.5, "second"), l(7.5, "same timestamp"), l(9, ""),
-            l(14, "after a marked gap"), l(17, "then a long silence follows this one"),
+            l(14, "after a marked gap"), l(16, ""), l(17, "then a long silence follows this one"),
             l(40, "word timed", end: 42), l(55, "last line"),
         ]
         return raw.enumerated().map { LyricLine(index: $0.offset, start: $0.element.start, end: $0.element.end,
@@ -362,8 +376,8 @@ extension LyricFrameTests {
             }
             pos += step
         }
-        // 7 line starts (two share a timestamp) + 3 breaks (after the long-silence line, the
-        // word-timed line and the last line).
+        // 7 line starts (two share a timestamp; the 1 s blank at 16 is only a breath) + 3 breaks
+        // (after the long-silence line, the word-timed line and the last line).
         #expect(changes == 10)
     }
 

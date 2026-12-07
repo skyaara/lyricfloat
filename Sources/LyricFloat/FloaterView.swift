@@ -125,28 +125,33 @@ extension EnvironmentValues {
 struct FloaterView: View {
     @ObservedObject var model: PlayerModel
 
-    /// The text scale, and the rows the bar's sung line may wrap onto at it. Fixed sizes are used
-    /// as-is. "Scale with Window" makes the text as large as the window can hold for the current
-    /// song: every line has to fit the width, on one row or wrapped onto up to three where the
-    /// height has room (one size per song, so lines are never individually squeezed). The card
+    /// The text scale, and the rows the bar's sung line may wrap onto at it. The largest size is
+    /// as large as the window can hold for the current song: every line has to fit the width, on
+    /// one row or wrapped onto up to three where the height has room (one size per song, so lines
+    /// are never individually squeezed). Small takes a share of that (see `TextSize`). The card
     /// keeps its own proportional scale, and only the bar wraps.
     @MainActor
     static func textFit(model: PlayerModel, layout: FloaterLayout, size: CGSize) -> (scale: CGFloat, rows: Int) {
-        if layout == .card { return (model.textSize.fixedScale ?? layout.scale(size), 1) }
+        let choice = model.textSize
+        if layout == .card { return (min(maxScale, max(minScale, layout.scale(size) * choice.cardFactor)), 1) }
         let base = Metrics(layout, size, 1, fixedText: true)
-        if let fixed = model.textSize.fixedScale {
-            return (fixed, layout == .bar ? lineRows(room: base.room, scale: fixed) : 1)
-        }
         let textWidth = barTextWidth(layout: layout, size: size, metrics: base)
-        guard case .synced(let lines, _) = model.lyrics, let id = model.track?.id else {
+        let next = choice.showsNext ? nextHeight : 0
+        let largest: (scale: CGFloat, rows: Int)
+        if case .synced(let lines, _) = model.lyrics, let id = model.track?.id {
+            largest = layout == .compact
+                ? (compactFit(textWidth: textWidth, room: base.room, widest: LineMeasure.widest(lines, song: id, size: 24)), 1)
+                : SongFit.fit(lines, song: id, textWidth: textWidth, room: base.room, next: next)
+        } else {
             // Messages and songs without lyrics: one row, as large as it fits.
-            if layout == .compact { return (compactFit(textWidth: textWidth, room: base.room, widest: 420), 1) }
-            return (barFit(textWidth: textWidth, room: base.room, widest: 420, maxRows: 1).scale, 1)
+            largest = layout == .compact
+                ? (compactFit(textWidth: textWidth, room: base.room, widest: 420), 1)
+                : (barFit(textWidth: textWidth, room: base.room, widest: 420, maxRows: 1).scale, 1)
         }
-        if layout == .compact {
-            return (compactFit(textWidth: textWidth, room: base.room, widest: LineMeasure.widest(lines, song: id, size: 24)), 1)
-        }
-        return SongFit.fit(lines, song: id, textWidth: textWidth, room: base.room)
+        guard choice.factor < 1 else { return largest }
+        // Smaller text always fits where larger text did, with as many rows or more.
+        let scale = max(minScale, largest.scale * choice.factor)
+        return (scale, layout == .bar && largest.rows > 1 ? lineRows(room: base.room, scale: scale, next: next) : largest.rows)
     }
 
     nonisolated static func compactFit(textWidth: CGFloat, room: CGFloat, widest: CGFloat) -> CGFloat {
@@ -168,7 +173,7 @@ struct FloaterView: View {
     nonisolated static let minScale: CGFloat = 0.6
     nonisolated static let maxScale: CGFloat = 2.6
     /// Heights in the bar at scale 1: one row of the sung line, the space around its rows, and
-    /// the next line under them with its gap.
+    /// the next line under them with its gap (Large leaves the next line out).
     nonisolated static let rowHeight = 24 * SweepLineView.rowHeight
     nonisolated static let rowPad = 24 * SweepLineView.rowPad
     nonisolated static let nextHeight: CGFloat = 21.6
@@ -177,11 +182,12 @@ struct FloaterView: View {
     /// it takes: its width has to fit on that many rows (a tenth spare, since rows break between
     /// words), and the rows plus the next line have to fit the height. Takes whichever row count
     /// gives the largest text, so the text only grows as the window grows.
-    nonisolated static func barFit(textWidth: CGFloat, room: CGFloat, widest: CGFloat, maxRows: Int) -> (scale: CGFloat, rows: Int) {
+    nonisolated static func barFit(textWidth: CGFloat, room: CGFloat, widest: CGFloat, maxRows: Int,
+                                   next: CGFloat = nextHeight) -> (scale: CGFloat, rows: Int) {
         var best: (scale: CGFloat, rows: Int) = (0, 1)
         for n in 1...max(1, maxRows) {
             let byWidth = textWidth * (n == 1 ? 1 : CGFloat(n) * 0.9) / max(widest, 1)
-            let byHeight = room / (rowHeight * CGFloat(n) + rowPad + nextHeight)
+            let byHeight = room / (rowHeight * CGFloat(n) + rowPad + next)
             if n > 1, byHeight < minScale { break }          // no room for this many rows
             let scale = min(maxScale, max(minScale, min(byWidth, byHeight)))
             if scale > best.scale { best = (scale, n) }
@@ -194,11 +200,11 @@ struct FloaterView: View {
     /// `lines` are the song's lines with their widths at scale 1, widest first. Returns the scale
     /// and the rows a line may take at it.
     nonisolated static func songFit(_ lines: [(text: String, width: CGFloat)], textWidth: CGFloat,
-                                    room: CGFloat) -> (scale: CGFloat, rows: Int) {
+                                    room: CGFloat, next: CGFloat = nextHeight) -> (scale: CGFloat, rows: Int) {
         let widest = (lines.first?.width ?? 0) + 8
-        let estimate = barFit(textWidth: textWidth, room: room, widest: widest, maxRows: maxLineRows).scale
+        let estimate = barFit(textWidth: textWidth, room: room, widest: widest, maxRows: maxLineRows, next: next).scale
         func fits(_ s: CGFloat) -> Bool {
-            let rows = lineRows(room: room, scale: s)
+            let rows = lineRows(room: room, scale: s, next: next)
             for line in lines {
                 if line.width * s <= textWidth { return true }   // this and every shorter line fit one row
                 let string = SweepLineView.attributed(line.text, fontSize: 24 * s, tracking: -0.2 * s)
@@ -219,12 +225,13 @@ struct FloaterView: View {
             }
             scale = low
         }
-        return (scale, lineRows(room: room, scale: scale))
+        return (scale, lineRows(room: room, scale: scale, next: next))
     }
 
-    /// Rows the sung line may take at a text scale, by what the height holds above the next line.
-    nonisolated static func lineRows(room: CGFloat, scale: CGFloat) -> Int {
-        max(1, min(maxLineRows, Int((room / max(scale, 0.01) - rowPad - nextHeight) / rowHeight + 1e-6)))
+    /// Rows the sung line may take at a text scale, by what the height holds above the next line
+    /// (`next` is the next line's height at scale 1, 0 when it isn't shown).
+    nonisolated static func lineRows(room: CGFloat, scale: CGFloat, next: CGFloat = nextHeight) -> Int {
+        max(1, min(maxLineRows, Int((room / max(scale, 0.01) - rowPad - next) / rowHeight + 1e-6)))
     }
 
     /// Shortest time between lyric redraws. Redrawing at a 120 or 144 Hz display's full rate
@@ -334,16 +341,17 @@ enum SongFit {
     private static var cache: [String: (scale: CGFloat, rows: Int)] = [:]
     private static var widths: (song: String, lines: [(text: String, width: CGFloat)])?
 
-    static func fit(_ lines: [LyricLine], song: String, textWidth: CGFloat, room: CGFloat) -> (scale: CGFloat, rows: Int) {
+    static func fit(_ lines: [LyricLine], song: String, textWidth: CGFloat, room: CGFloat,
+                    next: CGFloat) -> (scale: CGFloat, rows: Int) {
         let w = textWidth.rounded(.down), r = room.rounded(.down)
-        let key = "\(song)|\(w)|\(r)"
+        let key = "\(song)|\(w)|\(r)|\(next)"
         if let hit = cache[key] { return hit }
         if widths?.song != song {
             let texts = Set(lines.map(\.text).filter { !$0.isEmpty })
             let measured = texts.map { ($0, SweepLineView.attributed($0, fontSize: 24, tracking: -0.2).size().width) }
             widths = (song, measured.sorted { $0.1 > $1.1 }.map { (text: $0.0, width: $0.1) })
         }
-        let fit = FloaterView.songFit(widths?.lines ?? [], textWidth: w, room: r)
+        let fit = FloaterView.songFit(widths?.lines ?? [], textWidth: w, room: r, next: next)
         if cache.count > 256 { cache.removeAll() }
         cache[key] = fit
         return fit
@@ -419,7 +427,8 @@ private struct BarLayout: View {
                 case .message(let msg):
                     Message(title: msg.title, subtitle: compact ? nil : msg.subtitle, shimmer: msg.shimmer)
                 case .synced(let lines):
-                    BarLyrics(lines: lines, model: model, showNext: !compact, width: column)
+                    BarLyrics(lines: lines, model: model, showNext: !compact && model.textSize.showsNext,
+                              wraps: !compact, width: column)
                 case .noLyrics(let t, let reason):
                     NoLyricsBar(model: model, track: t, reason: reason, compact: compact)
                 }
@@ -440,7 +449,10 @@ private struct BarLayout: View {
 private struct BarLyrics: View {
     let lines: [LyricLine]
     @ObservedObject var model: PlayerModel
+    /// The next line under the sung one (left out in the strip, and at the Large text size).
     let showNext: Bool
+    /// Whether a long line may wrap onto more rows (not in the strip).
+    let wraps: Bool
     /// Width of the text column, which a long line wraps to.
     let width: CGFloat
     @Environment(\.ui) private var s
@@ -450,8 +462,8 @@ private struct BarLyrics: View {
 
     var body: some View {
         // A sung line animates itself (see SweepLine) and the model's lyricStep redraws this view
-        // when the line changes, so only instrumental breaks, with their dots and beat bars,
-        // are redrawn every frame.
+        // when the line changes, so only instrumental breaks, with their beat bars, are redrawn
+        // every frame.
         let now = Date()
         let duration = model.track?.duration ?? 0
         let live = model.state == .playing
@@ -462,17 +474,27 @@ private struct BarLyrics: View {
             let _ = model.noteFrame(date)
             let f = lines.frame(at: model.position(at: date), trackDuration: duration, lead: PlayerModel.lineLead)
             let _ = model.noteDrawn(f.id)
-            let levels = AudioBeat.shared.levels()
-            let showBeats = BeatGate.open(f, levels: levels, enabled: model.beats)
+            let showBeats = BeatGate.open(f, enabled: model.beats)
             // A line too long for the width wraps, where the bar has the height for more rows.
-            let maxRows = showNext ? lineRows : 1
+            let maxRows = wraps ? lineRows : 1
             let rows = SweepLineView.rowCount(text: f.text, fontSize: 24 * s, tracking: -0.2 * s,
                                               width: width, maxRows: maxRows)
+            let block: CGFloat = f.isGap ? 32 * s : 24 * s * (SweepLineView.rowHeight * CGFloat(rows) + SweepLineView.rowPad)
+            // With the next line on show, the new line grows up out of it; without, it rises from
+            // just below.
+            let scroll = AnyTransition.lyricScroll(rise: showNext ? block / 2 + 14.4 * s : block * 0.6,
+                                                   from: showNext ? 14.0 / 24 : 0.9, fade: showNext ? 0.42 : 0, leave: block + 6 * s)
+            // The old next line becomes the sung one: the new sung line starts as it, in its place
+            // and shade, so it goes at once. The new next line follows it up from below.
+            let nextIn = AnyTransition.opacity.combined(with: .offset(y: 10 * s)).animation(.smooth(duration: 0.45).delay(0.12))
+            let nextSwap = AnyTransition.asymmetric(insertion: nextIn, removal: .identity)
+            let enter = AnyTransition.asymmetric(insertion: AnyTransition.opacity.combined(with: .offset(y: 12 * s)), removal: .opacity)
 
             ZStack(alignment: .leading) {
                 if showBeats {
                     // Instrumental break: the bars take over the whole text area.
-                    BeatBars(levels: levels, barWidth: max(2, 2.5 * s), spacing: max(2.5, 3.5 * s))
+                    BeatBars(levels: AudioBeat.shared.levels(), barWidth: max(2, 2.5 * s), spacing: max(2.5, 3.5 * s),
+                             date: date)
                         .frame(maxWidth: .infinity)
                         .frame(height: m.room)
                         .mask(LinearGradient(stops: [.init(color: .black, location: 0),
@@ -491,16 +513,20 @@ private struct BarLyrics: View {
                                           clock: model.clock, playing: model.state == .playing,
                                           karaoke: model.karaoke, maxRows: maxRows, wrapWidth: width)
                                     .frame(maxWidth: .infinity)
-                                    .frame(height: 24 * s * (SweepLineView.rowHeight * CGFloat(rows) + SweepLineView.rowPad))
+                                    .frame(height: block)
                                     .allowsHitTesting(false)
                                     .accessibilityElement()
                                     .accessibilityLabel(f.text)
                             }
                         }
                         .id(f.id)
-                        .transition(.lyricSwap)
+                        .transition(scroll)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 32 * s, alignment: .leading)
+                    // The new line's height, set outright: a line on its way out would otherwise
+                    // hold the slot at its own height until it had gone, then let everything
+                    // below jump when a line on more or fewer rows came in.
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: max(32 * s, block), alignment: .leading)
 
                     if showNext {
                         Group {
@@ -516,12 +542,12 @@ private struct BarLyrics: View {
                         }
                         .lineLimit(1)
                         .id("next-\(f.id)-\(model.hovering)")
-                        .transition(.opacity)
+                        .transition(nextSwap)
                     }
                 }
-                    .animation(.smooth(duration: 0.38), value: f.id)
+                    .animation(.smooth(duration: 0.5), value: f.id)
                     .animation(.easeOut(duration: 0.2), value: model.hovering)
-                    .transition(.opacity)
+                    .transition(enter)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -733,13 +759,15 @@ private struct CardLyrics: View {
 
             VStack(alignment: .leading, spacing: 14 * s) {
                 ForEach(rows) { row in
-                    rowView(row, frame: f)
-                        .transition(.opacity)
+                    rowView(row, frame: f, date: date)
+                        // The list scrolls: lines leave over the top and arrive from below.
+                        .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: rowHeight * 0.6)),
+                                                removal: .opacity.combined(with: .offset(y: -rowHeight * 0.8))))
                 }
             }
             .padding(.top, topFade)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .animation(.smooth(duration: 0.5), value: f.id)
+            .animation(.smooth(duration: 0.55), value: f.id)
         }
         .mask(
             LinearGradient(stops: [
@@ -752,52 +780,33 @@ private struct CardLyrics: View {
     }
 
     @ViewBuilder
-    private func rowView(_ row: Row, frame f: LyricFrame) -> some View {
+    private func rowView(_ row: Row, frame f: LyricFrame, date: Date) -> some View {
         let font = Font.helvetica(22 * s, .medium)
         switch row.kind {
         case .dots:
-            let levels = AudioBeat.shared.levels()
-            if BeatGate.open(f, levels: levels, enabled: model.beats) {
-                BeatBars(levels: levels, barWidth: max(2, 3 * s), spacing: max(2.5, 4 * s))
+            if BeatGate.open(f, enabled: model.beats) {
+                BeatBars(levels: AudioBeat.shared.levels(), barWidth: max(2, 3 * s), spacing: max(2.5, 4 * s), date: date)
                     .frame(maxWidth: .infinity)
                     .frame(height: 22 * s * 1.35 * 2)   // two lines of text tall, whatever the window size
                     .transition(.beatExpand)
             } else {
                 GapDots(progress: f.gapProgress, accent: model.accent)
             }
-        case .current:
-            // Karaoke sweep when the line fits on one row, otherwise light the whole line.
-            if LineMeasure.width(row.text, size: 22 * s) <= width {
-                // The hidden Text gives the row exactly the size its neighbours have.
-                Text(row.text)
-                    .font(font)
-                    .tracking(-0.2 * s)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .hidden()
-                    .overlay(alignment: .leading) {
-                        SweepLine(text: row.text, lineIndex: row.index, lines: lines, model: model,
-                                  clock: model.clock, playing: model.state == .playing,
-                                  karaoke: model.karaoke, size: 22, follows: false)
-                            .allowsHitTesting(false)
-                    }
-                    .accessibilityElement()
-                    .accessibilityLabel(row.text)
-            } else {
-                Text(row.text)
-                    .font(font)
-                    .tracking(-0.2 * s)
-                    .foregroundStyle(.white)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
+        case .past, .current, .future:
+            // Every line is one Text, which moves with the list as it scrolls; the sung line's
+            // fill is drawn over it in SwiftUI too. (The bar's Core Animation sweep is an AppKit
+            // view, which SwiftUI doesn't move smoothly with a scrolling list: it left the old
+            // line behind and dropped the new one into place.)
+            let fills = row.kind == .current && LineMeasure.width(row.text, size: 22 * s) <= width
+            let opacity: Double = switch row.kind {
+            case .current: fills ? Double(SweepLineView.unsungAlpha) : 1
+            case .past: 0.3
+            default: max(0.22, 0.5 - 0.07 * Double(row.distance))
             }
-        case .past, .future:
-            Text(row.text)
-                .font(font)
-                .tracking(-0.2 * s)
-                .foregroundStyle(.white.opacity(row.kind == .past ? 0.3 : max(0.22, 0.5 - 0.07 * Double(row.distance))))
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+            CardLine(text: row.text, lineIndex: row.index, lines: lines, model: model, font: font,
+                     opacity: opacity, fills: fills, lineLimit: row.kind == .current ? 3 : 2)
+                .accessibilityElement()
+                .accessibilityLabel(row.text)
         }
     }
 
@@ -820,6 +829,51 @@ private struct CardLyrics: View {
             for i in (cur + 1)..<max(cur + 1, min(sung.count, cur + 1 + after)) { rows.append(line(i, .future, i - cur)) }
         }
         return rows
+    }
+}
+
+/// A line of the card's list. The sung line's karaoke fill is the text's own colour, a gradient
+/// from white to dim at the sung position, so it moves with the line as the list scrolls (a
+/// separate layer over the text stayed put while the row moved).
+private struct CardLine: View {
+    let text: String
+    let lineIndex: Int
+    let lines: [LyricLine]
+    @ObservedObject var model: PlayerModel
+    let font: Font
+    let opacity: Double
+    /// Whether this line shows the fill (the sung line, where it fits on one row).
+    let fills: Bool
+    let lineLimit: Int
+    @Environment(\.ui) private var s
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: FloaterView.frameInterval, paused: !fills || model.state != .playing)) { ctx in
+            Text(text)
+                .font(font)
+                .tracking(-0.2 * s)
+                .foregroundStyle(style(at: ctx.date))
+                // Dimming is the view's opacity, which animates as a line changes role (a
+                // gradient's colours don't). A sung line ends fully filled, white, so it fades
+                // smoothly to the sung lines' grey.
+                .opacity(fills ? 1 : opacity)
+                .lineLimit(lineLimit)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func style(at date: Date) -> LinearGradient {
+        guard fills else { return LinearGradient(colors: [.white, .white], startPoint: .leading, endPoint: .trailing) }
+        let f = lines.frame(at: model.position(at: date), trackDuration: model.track?.duration ?? 0, lead: PlayerModel.lineLead)
+        let p = !model.karaoke ? 1 : f.lineIndex == lineIndex && !f.isGap ? f.progress : f.lineIndex > lineIndex ? 1 : 0
+        // A soft edge 26 pt wide that starts before the text and ends after it.
+        let e = Double(26 * s / max(1, LineMeasure.width(text, size: 22 * s)))
+        let a = min(1, max(0, p * (1 + e) - e)), b = min(1, max(a, p * (1 + e)))
+        let sung = Color.white, unsung = Color.white.opacity(Double(SweepLineView.unsungAlpha))
+        return LinearGradient(stops: [.init(color: sung, location: 0), .init(color: sung, location: a),
+                                      .init(color: unsung, location: b), .init(color: unsung, location: 1)],
+                              startPoint: .leading, endPoint: .trailing)
     }
 }
 
@@ -1052,13 +1106,10 @@ private struct Thumb: View {
     }
 }
 
-/// When an instrumental break should switch from the dots to the full beat visualizer:
-/// real audio is arriving, the break is long enough to be worth it, and it isn't about to end
-/// (the bars fold away a moment early so the next line has time to appear).
+/// When the beat bars fill an instrumental break, from the intro to the moment the next line comes
+/// in: whenever the visualizer is on. Until sound arrives they rest in a slow wave.
 enum BeatGate {
-    static func open(_ f: LyricFrame, levels: AudioBeat.Levels, enabled: Bool) -> Bool {
-        enabled && f.isGap && levels.hasSignal && f.gapLength >= 3 && f.gapRemaining > 0.7
-    }
+    static func open(_ f: LyricFrame, enabled: Bool) -> Bool { enabled && f.isGap }
 }
 
 private struct Expand: ViewModifier {
@@ -1097,11 +1148,13 @@ private struct LiveBeat: View {
 }
 
 /// Frequency bars, lows on the left, drawn in one Canvas pass so they stay crisp and cheap.
-/// Bars grow from the centre line and kick a little taller on each detected beat.
+/// Bars grow from the centre line and kick taller and brighter on each detected beat.
 private struct BeatBars: View {
     let levels: AudioBeat.Levels
     let barWidth: CGFloat
     let spacing: CGFloat
+    /// The frame's time, for the resting wave; nil draws silence flat.
+    var date: Date? = nil
     var kick = true
 
     var body: some View {
@@ -1109,17 +1162,26 @@ private struct BeatBars: View {
             let count = max(4, Int((size.width + spacing) / (barWidth + spacing)))
             let bands = levels.bands
             let last = Float(bands.count - 1)
-            let kick = 1 + (self.kick ? 0.18 : 0) * CGFloat(levels.beat)
+            let live = levels.hasSignal
+            let beat = live && self.kick ? CGFloat(levels.beat) : 0
+            let kick = 1 + 0.3 * beat
+            let t = date?.timeIntervalSinceReferenceDate ?? 0
             for i in 0..<count {
-                let t = Float(i) / Float(max(1, count - 1))
-                let fb = t * last
-                let b0 = Int(fb), b1 = min(b0 + 1, bands.count - 1)
-                let v = CGFloat(bands[b0] + (bands[b1] - bands[b0]) * (fb - Float(b0)))
+                let v: CGFloat
+                if live {
+                    let fb = Float(i) / Float(max(1, count - 1)) * last
+                    let b0 = Int(fb), b1 = min(b0 + 1, bands.count - 1)
+                    v = CGFloat(bands[b0] + (bands[b1] - bands[b0]) * (fb - Float(b0)))
+                } else {
+                    // No sound yet (or paused): a low, slow wave rather than dead dots.
+                    v = date == nil ? 0 : 0.07 * CGFloat(0.5 + 0.5 * sin(t * 2.4 - Double(i) * 0.38))
+                }
                 let h = min(size.height, max(barWidth, size.height * (0.1 + 0.9 * v) * kick))
                 let rect = CGRect(x: CGFloat(i) * (barWidth + spacing), y: (size.height - h) / 2,
                                   width: barWidth, height: h)
+                // Each kick also brightens the bars for a moment, so the beat reads at a glance.
                 ctx.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2),
-                         with: .color(.white.opacity(0.32 + 0.68 * Double(v))))
+                         with: .color(.white.opacity(min(1, 0.32 + 0.68 * Double(v) + 0.25 * Double(beat)))))
             }
         }
     }
@@ -1279,27 +1341,41 @@ private struct CloseButton: View {
 
 // MARK: - Transitions
 
-private struct Lift: ViewModifier {
+/// One step of a scroll, `p` of the way from in place (0) to `y` away (1). The fade runs ahead of
+/// the motion by `fadeLead` (1 = together), so a line moving off clears before the next one
+/// reaches it.
+private struct ScrollStep: ViewModifier, Animatable {
+    var p: CGFloat
     let y: CGFloat
-    let blur: CGFloat
-    let opacity: Double
     let scale: CGFloat
+    let opacity: Double
+    let blur: CGFloat
+    let fadeLead: Double
+    var animatableData: CGFloat {
+        get { p }
+        set { p = newValue }
+    }
     func body(content: Content) -> some View {
+        let t = min(1, max(0, Double(p)))
+        let fade = 1 - pow(1 - t, fadeLead)
         content
-            .scaleEffect(scale, anchor: .leading)
-            .offset(y: y)
-            .blur(radius: blur)
-            .opacity(opacity)
+            .scaleEffect(1 - (1 - scale) * p, anchor: .leading)
+            .offset(y: y * p)
+            .blur(radius: blur * p)
+            .opacity(1 - (1 - opacity) * fade)
     }
 }
 
 extension AnyTransition {
-    static var lyricSwap: AnyTransition {
+    /// A line change as one scroll: the new line comes up from `rise` below, growing from `from`
+    /// of its size and `fade` of its opacity, while the old one rises its whole height (`leave`) and is gone within the
+    /// first part of the move, so lines on several rows never show through each other.
+    static func lyricScroll(rise: CGFloat, from: CGFloat, fade: Double, leave: CGFloat) -> AnyTransition {
         .asymmetric(
-            insertion: .modifier(active: Lift(y: 14, blur: 5, opacity: 0, scale: 0.96),
-                                 identity: Lift(y: 0, blur: 0, opacity: 1, scale: 1)),
-            removal: .modifier(active: Lift(y: -14, blur: 5, opacity: 0, scale: 0.97),
-                               identity: Lift(y: 0, blur: 0, opacity: 1, scale: 1))
+            insertion: .modifier(active: ScrollStep(p: 1, y: rise, scale: from, opacity: fade, blur: 0, fadeLead: 1),
+                                 identity: ScrollStep(p: 0, y: rise, scale: from, opacity: fade, blur: 0, fadeLead: 1)),
+            removal: .modifier(active: ScrollStep(p: 1, y: -leave, scale: 0.94, opacity: 0, blur: 0, fadeLead: 7),
+                               identity: ScrollStep(p: 0, y: -leave, scale: 0.94, opacity: 0, blur: 0, fadeLead: 7))
         )
     }
 }

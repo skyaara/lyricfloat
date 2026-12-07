@@ -51,14 +51,15 @@ extension Array where Element == LyricLine {
             self[(i + 1)...].first { !$0.text.isEmpty }?.text
         }
 
-        guard let i = lastIndex(where: { $0.start <= pos + lead }) else {
+        guard let raw = lastIndex(where: { $0.start <= pos + lead }) else {
             let p = first.start > 0 ? pos / first.start : 1
             return LyricFrame(id: -1, text: "", progress: 0, isGap: true, gapProgress: p.clamped,
                               gapRemaining: first.start - pos, gapLength: first.start, next: nextText(after: -1))
         }
 
+        let i = shownLine(raw, trackDuration: trackDuration)
         let line = self[i]
-        let nextStart = i + 1 < count ? self[i + 1].start : Swift.max(trackDuration, line.start + 4)
+        let nextStart = self.nextStart(after: i, trackDuration: trackDuration)
 
         if line.text.isEmpty {
             let p = (pos - line.start) / Swift.max(0.1, nextStart - line.start)
@@ -92,20 +93,50 @@ extension Array where Element == LyricLine {
 }
 
 extension Array where Element == LyricLine {
+    /// Blank lines shorter than this once the singing has begun are a breath, not a break: the
+    /// sung line stays on screen through them instead of flashing the break's dots or bars.
+    static var shortestBreak: Double { 3 }
+
+    /// Whether line `k` is such a breath.
+    func isPause(_ k: Int, trackDuration: Double) -> Bool {
+        guard self[k].text.isEmpty, self[..<k].contains(where: { !$0.text.isEmpty }) else { return false }
+        // Blanks in a row are one silence, so measure to the next sung line.
+        let end = self[(k + 1)...].first { !$0.text.isEmpty }?.start ?? Swift.max(trackDuration, self[k].start + 4)
+        return end - self[k].start < Self.shortestBreak
+    }
+
+    /// The line shown once line `k` has started: a pause keeps the line before it.
+    func shownLine(_ k: Int, trackDuration: Double) -> Int {
+        var i = k
+        while i > 0, isPause(i, trackDuration: trackDuration) { i -= 1 }
+        return i
+    }
+
+    /// When the line after `i` takes over, skipping pauses.
+    func nextStart(after i: Int, trackDuration: Double) -> Double {
+        var k = i + 1
+        while k < count, isPause(k, trackDuration: trackDuration) { k += 1 }
+        return k < count ? self[k].start : Swift.max(trackDuration, self[i].start + 4)
+    }
+
     /// The next playback position (after `pos`) at which `frame(at:)` shows something different:
     /// the next line coming on screen, or a sung line giving way to an instrumental break.
     /// The karaoke fill inside a line is not a change. nil when nothing more changes.
     func nextChange(after pos: Double, trackDuration: Double, lead: Double = 0) -> Double? {
         guard !isEmpty else { return nil }
-        let i = lastIndex(where: { $0.start <= pos + lead }) ?? -1
+        let raw = lastIndex(where: { $0.start <= pos + lead }) ?? -1
+        let i = raw >= 0 ? shownLine(raw, trackDuration: trackDuration) : -1
         var next: Double?
-        // The first later line (several lines can share a timestamp).
-        if let later = self[(i + 1)...].first(where: { $0.start - lead > pos }) { next = later.start - lead }
+        // The first later line that isn't a pause (several lines can share a timestamp).
+        if let later = indices.first(where: { $0 > raw && self[$0].start - lead > pos
+                                                && !isPause($0, trackDuration: trackDuration) }) {
+            next = self[later].start - lead
+        }
         if i >= 0, !self[i].text.isEmpty {
             // Mirrors the break rule in `frame(at:)`, which switches just after `end + 1.5`
             // (strictly after, hence the next representable value).
             let line = self[i]
-            let nextStart = i + 1 < count ? self[i + 1].start : Swift.max(trackDuration, line.start + 4)
+            let nextStart = self.nextStart(after: i, trackDuration: trackDuration)
             let end = line.end ?? line.start + Swift.max(4, Double(line.text.count) * 0.12 + 2)
             let breakAt = (end + 1.5).nextUp
             if nextStart - end > (line.end == nil ? 8.0 : 6.0), breakAt > pos { next = Swift.min(next ?? breakAt, breakAt) }

@@ -541,7 +541,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let i = item(size.title, #selector(pickTextSize(_:)), on: model.textSize == size)
             i.representedObject = size.rawValue
             textMenu.addItem(i)
-            if size == .window { textMenu.addItem(.separator()) }
         }
         let textItem = NSMenuItem(title: "Text Size", action: nil, keyEquivalent: "")
         textItem.submenu = textMenu

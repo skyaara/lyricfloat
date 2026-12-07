@@ -45,6 +45,8 @@ final class DemoPlayer {
 
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: f.processingFormat)
+        // LYRICFLOAT_DEMO_MUTE=1: play silently (the beat bars still get the song).
+        if ProcessInfo.processInfo.environment["LYRICFLOAT_DEMO_MUTE"] == "1" { engine.mainMixerNode.outputVolume = 0 }
         do { try engine.start() } catch { return nil }
         signal(SIGUSR1, SIG_IGN)
         let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)

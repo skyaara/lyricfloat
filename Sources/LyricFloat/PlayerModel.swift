@@ -1,25 +1,27 @@
 import AppKit
 import SwiftUI
 
+/// Every size follows the window. Medium is as large as the window holds with the next line shown
+/// under the sung one; Small is four-fifths of that; Large drops the next line so the sung line
+/// grows into its space.
 enum TextSize: String, CaseIterable {
-    case window, small, medium, large
-    var title: String {
+    case small, medium, large
+    var title: String { rawValue.capitalized }
+    /// Share of the largest size that fits.
+    var factor: CGFloat { self == .small ? 0.8 : 1 }
+    /// Whether the bar shows the next line under the sung one.
+    var showsNext: Bool { self != .large }
+    /// The lyric list's scale relative to its design size for the window.
+    var cardFactor: CGFloat {
         switch self {
-        case .window: return "Scale with Window"
-        case .small: return "Small"
-        case .medium: return "Medium"
-        case .large: return "Large"
-        }
-    }
-    /// nil = scale with the window.
-    var fixedScale: CGFloat? {
-        switch self {
-        case .window: return nil
         case .small: return 0.85
-        case .medium: return 1.0
-        case .large: return 1.25
+        case .medium: return 1
+        case .large: return 1.2
         }
     }
+
+    /// A saved setting; "window" (Scale with Window, before 1.0.3) was what Medium is now.
+    init(saved: String?) { self = TextSize(rawValue: saved ?? "") ?? .medium }
 }
 
 enum FloaterStyle: String, CaseIterable {
@@ -69,7 +71,7 @@ final class PlayerModel: ObservableObject {
     @Published var hovering = false
 
     /// How early a new lyric line appears, so its entrance animation lands on the first sung word.
-    static let lineLead = 0.22
+    static let lineLead = 0.3
 
     /// Largest sync nudge either way; anything beyond this is a wrong match, not a timing issue.
     static let maxOffset = 10.0
@@ -92,7 +94,7 @@ final class PlayerModel: ObservableObject {
             if !beats { AudioBeat.shared.stop() }
         }
     }
-    /// Fixed text size, or scale text with the window.
+    /// How large the lyrics are within the window.
     @Published var textSize: TextSize {
         didSet { defaults.set(textSize.rawValue, forKey: "textSize") }
     }
@@ -119,7 +121,7 @@ final class PlayerModel: ObservableObject {
         offset = savedOffset.isNaN ? 0 : min(Self.maxOffset, max(-Self.maxOffset, savedOffset))
         karaoke = defaults.object(forKey: "karaoke") as? Bool ?? true
         beats = defaults.object(forKey: "beats") as? Bool ?? true
-        textSize = TextSize(rawValue: defaults.string(forKey: "textSize") ?? "") ?? .window
+        textSize = TextSize(saved: defaults.string(forKey: "textSize"))
         style = FloaterStyle(rawValue: defaults.string(forKey: "style") ?? "") ?? .album
     }
 

@@ -233,7 +233,7 @@ import Testing
         defaults.set("nonsense", forKey: "style")
         defaults.set(500.0, forKey: "syncOffset")
         let m = model()
-        #expect(m.textSize == .window && m.style == .album && m.offset == PlayerModel.maxOffset && m.karaoke && m.beats)
+        #expect(m.textSize == .medium && m.style == .album && m.offset == PlayerModel.maxOffset && m.karaoke && m.beats)
     }
 
     @Test func closeButtonCallsTheApp() {
@@ -660,9 +660,13 @@ actor Gate {
     }
 
     @Test func textSizesAreOrdered() {
-        #expect(TextSize.window.fixedScale == nil)
-        #expect(TextSize.small.fixedScale! < TextSize.medium.fixedScale! && TextSize.medium.fixedScale! < TextSize.large.fixedScale!)
-        for t in TextSize.allCases { #expect(TextSize(rawValue: t.rawValue) == t) }
+        #expect(TextSize.allCases.map(\.title) == ["Small", "Medium", "Large"])
+        #expect(TextSize.small.factor < TextSize.medium.factor)
+        #expect(TextSize.small.cardFactor < TextSize.medium.cardFactor && TextSize.medium.cardFactor < TextSize.large.cardFactor)
+        #expect(TextSize.medium.showsNext && !TextSize.large.showsNext)
+        // Scale with Window, from before 1.0.3, is Medium now.
+        #expect(TextSize(saved: "window") == .medium && TextSize(saved: nil) == .medium)
+        for t in TextSize.allCases { #expect(TextSize(saved: t.rawValue) == t) }
         for st in FloaterStyle.allCases { #expect(FloaterStyle(rawValue: st.rawValue) == st) }
     }
 }
@@ -675,13 +679,13 @@ actor Gate {
     }
     var live: AudioBeat.Levels { AudioBeat.Levels(updated: Date(), lastLoud: Date()) }
 
-    @Test func gateOpensOnlyForRealBreaks() {
-        #expect(BeatGate.open(frame(gap: true, length: 10, remaining: 5), levels: live, enabled: true))
-        #expect(!BeatGate.open(frame(gap: true, length: 10, remaining: 5), levels: live, enabled: false))
-        #expect(!BeatGate.open(frame(gap: false, length: 10, remaining: 5), levels: live, enabled: true))
-        #expect(!BeatGate.open(frame(gap: true, length: 2, remaining: 1.5), levels: live, enabled: true))   // too short
-        #expect(!BeatGate.open(frame(gap: true, length: 10, remaining: 0.5), levels: live, enabled: true))  // about to end
-        #expect(!BeatGate.open(frame(gap: true, length: 10, remaining: 5), levels: AudioBeat.Levels(), enabled: true)) // silence
+    /// The bars hold a break from start to end (no dots as it closes), and only breaks.
+    @Test func barsFillEveryBreak() {
+        #expect(BeatGate.open(frame(gap: true, length: 10, remaining: 5), enabled: true))
+        #expect(BeatGate.open(frame(gap: true, length: 10, remaining: 0.2), enabled: true))
+        #expect(BeatGate.open(frame(gap: true, length: 2, remaining: 1.5), enabled: true))     // a short intro
+        #expect(!BeatGate.open(frame(gap: true, length: 10, remaining: 5), enabled: false))
+        #expect(!BeatGate.open(frame(gap: false, length: 10, remaining: 5), enabled: true))
     }
 
     @Test func signalNeedsFreshLoudAudio() {
@@ -752,13 +756,39 @@ actor Gate {
             }
         }
         #expect(peak > 0.2)
+        #expect(a.kicks >= 5 && a.kicks <= 6)
 
         let steady = AudioBeat()
-        var steadyPeak: Float = 0
+        var steadyPeak: Float = 0, started = 0
         for k in 0..<150 {
             steady.feed(sine(60, rate: 48_000, count: 512, amp: 0.5, phase: k * 512))
+            if k == 60 { started = steady.kicks }     // the tone starting is one onset
             if k > 60 { steadyPeak = max(steadyPeak, steady.levels().beat) }
         }
         #expect(steadyPeak < 0.1)
+        #expect(started <= 1 && steady.kicks == started)
+    }
+
+    /// Kicks over a loud, steady bass line still register (they used to be lost once the bass
+    /// filled its bars), one per kick, on the hop the kick starts or just after.
+    @Test func kicksOverABassLine() {
+        let a = AudioBeat()
+        var phase = 0, heard: [Int] = []
+        for cycle in 0..<8 {
+            for k in 0..<48 {                       // 48 × 256 samples ≈ 0.26 s per beat
+                var block = sine(55, rate: 48_000, count: 256, amp: 0.4, phase: phase)
+                if k < 8 {
+                    let decay = Float(8 - k) / 8
+                    block = zip(block, sine(90, rate: 48_000, count: 256, amp: 0.9 * decay, phase: phase)).map { $0 + $1 }
+                }
+                phase += 256
+                let before = a.kicks
+                a.feed(block)
+                if a.kicks > before { heard.append(cycle * 48 + k) }
+            }
+        }
+        #expect(heard.count >= 7)
+        // Each one lands within ~20 ms (4 hops) of its kick's start.
+        for h in heard.dropFirst() { #expect(h % 48 <= 4, "kick heard \(h % 48) hops late") }
     }
 }
