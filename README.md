@@ -45,7 +45,8 @@ Needs macOS 15 or later and the Spotify desktop app. The app is signed and notar
 2. Open it with Spotify running, and allow it to control Spotify when macOS asks.
 3. Press play. For beat bars, also allow System Audio Recording; you can turn them off in the menu.
 
-There is no Dock icon. Settings are in the menu-bar icon and on right-click of the window.
+On first launch a short welcome walks through these steps. There is no Dock icon: settings are
+in the menu-bar icon and on right-click of the window.
 
 ## Privacy
 

@@ -66,6 +66,7 @@ Everything is in `Sources/LyricFloat`:
 | File | What is in it |
 |---|---|
 | `App.swift` | The floating panel, menus, resizing, the global hotkey |
+| `Onboarding.swift` | The first-launch welcome that connects Spotify |
 | `FloaterView.swift`, `SweepLine.swift` | The SwiftUI layouts and the karaoke sweep |
 | `PlayerModel.swift`, `Spotify.swift` | Track state and the Apple Events bridge to Spotify |
 | `Lyrics.swift` | LRCLIB client, cache, and the lyrics parsers |

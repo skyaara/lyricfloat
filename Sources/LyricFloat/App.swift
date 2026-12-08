@@ -224,6 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var panel: FloaterPanel!
     private var statusItem: NSStatusItem!
     private var demoBackdrop: NSWindow?
+    private var welcome: OnboardingWindowController?
     private var hotKeyRef: EventHotKeyRef?
     /// Opts out of App Nap, which otherwise throttles our timers and redraws whenever
     /// another app is focused, freezing the lyrics.
@@ -257,7 +258,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         model.start()
         // Dev aid for screenshots: LYRICFLOAT_FORCE_HOVER=1 keeps the hover state on.
         if ProcessInfo.processInfo.environment["LYRICFLOAT_FORCE_HOVER"] == "1" { model.hovering = true }
-        if UserDefaults.standard.object(forKey: "visible") as? Bool ?? true { show() }
+        if OnboardingModel.isNeeded() { showWelcome() }
+        else if UserDefaults.standard.object(forKey: "visible") as? Bool ?? true { show() }
         startDiagnostics()
         if ProcessInfo.processInfo.environment["LYRICFLOAT_SELFTEST"] == "1" { startSelfTest() }
         if ProcessInfo.processInfo.environment["LYRICFLOAT_SELFTEST"] == "menu" {
@@ -503,6 +505,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         UserDefaults.standard.set(false, forKey: "visible")
     }
 
+    /// The first-launch guide. The floater comes up when it closes.
+    @objc private func showWelcome() {
+        appendDiagnostics("ACTION showWelcome\n")
+        if let welcome { welcome.show(); return }
+        let controller = OnboardingWindowController(player: model) { [weak self] in
+            guard let self else { return }
+            self.welcome = nil
+            if !self.shown { self.show() }
+        }
+        welcome = controller
+        controller.show()
+    }
+
     @objc private func toggleVisible() {
         appendDiagnostics("ACTION toggleVisible\n")
         shown ? hide() : show()
@@ -582,6 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             menu.addItem(item("Open Automation Settings…", #selector(openAutomationSettings)))
         }
         menu.addItem(item("Open at Login", #selector(toggleLogin), on: SMAppService.mainApp.status == .enabled))
+        menu.addItem(item("Welcome Guide…", #selector(showWelcome)))
         menu.addItem(.separator())
         let info = Bundle.main.infoDictionary
         let release = info?["LFReleaseName"] as? String ?? info?["CFBundleShortVersionString"] as? String ?? "dev"

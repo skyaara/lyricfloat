@@ -792,3 +792,31 @@ actor Gate {
         for h in heard.dropFirst() { #expect(h % 48 <= 4, "kick heard \(h % 48) hops late") }
     }
 }
+
+// MARK: - First-launch welcome
+
+@Suite struct OnboardingTests {
+    @Test func accessFromPermissionAnswers() {
+        #expect(SpotifyAccess.from(status: noErr) == .granted)
+        #expect(SpotifyAccess.from(status: -1743) == .denied)
+        #expect(SpotifyAccess.from(status: -1744) == .notAsked)
+        #expect(SpotifyAccess.from(status: -600) == .closed)
+        #expect(SpotifyAccess.from(status: -1) == .unknown)
+    }
+
+    func defaults(_ values: [String: Any]) -> UserDefaults {
+        let d = UserDefaults(suiteName: "onboarding-test-\(UUID().uuidString)")!
+        for (k, v) in values { d.set(v, forKey: k) }
+        return d
+    }
+
+    @MainActor @Test func newUsersGetTheWelcome() {
+        #expect(OnboardingModel.isNeeded(defaults([:])))
+    }
+
+    @MainActor @Test func earlierUsersAndFinishedWelcomesDont() {
+        #expect(!OnboardingModel.isNeeded(defaults(["onboarded": true])))
+        #expect(!OnboardingModel.isNeeded(defaults(["visible": true])))
+        #expect(!OnboardingModel.isNeeded(defaults(["size": "{400, 100}"])))
+    }
+}

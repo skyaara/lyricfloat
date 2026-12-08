@@ -2,6 +2,13 @@
 
 What changed in each release of LyricFloat. Downloads are on the [releases page](https://github.com/skyaara/lyricfloat/releases).
 
+## 1.0.4 — 9 December 2026
+
+### A welcome on first launch
+- **Four short steps** get LyricFloat working the first time it opens: a welcome, connecting to Spotify, beat bars on or off, and a few tips with an Open at Login switch. The lyrics window comes up when it's done.
+- **Connecting to Spotify shows where things stand.** It checks every second and offers the one thing to do next: get Spotify if it isn't installed, open it if it's closed, ask macOS for access, or open System Settings if access was turned down.
+- **Open it again any time** with Welcome Guide… in the menu-bar menu. Anyone updating from an earlier version doesn't see it on their own.
+
 ## 1.0.3 — 8 December 2026
 
 ### Beat bars
