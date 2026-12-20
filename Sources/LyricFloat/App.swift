@@ -243,6 +243,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Decided before the floater is built: placing its window saves an origin, which would
+        // make a brand-new user look like an earlier one and skip the welcome.
+        let needsWelcome = OnboardingModel.isNeeded()
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
             reason: "Keeps synced lyrics animating while other apps are focused")
@@ -258,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         model.start()
         // Dev aid for screenshots: LYRICFLOAT_FORCE_HOVER=1 keeps the hover state on.
         if ProcessInfo.processInfo.environment["LYRICFLOAT_FORCE_HOVER"] == "1" { model.hovering = true }
-        if OnboardingModel.isNeeded() { showWelcome() }
+        if needsWelcome { showWelcome() }
         else if UserDefaults.standard.object(forKey: "visible") as? Bool ?? true { show() }
         startDiagnostics()
         if ProcessInfo.processInfo.environment["LYRICFLOAT_SELFTEST"] == "1" { startSelfTest() }

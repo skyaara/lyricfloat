@@ -2,6 +2,10 @@
 
 What changed in each release of LyricFloat. Downloads are on the [releases page](https://github.com/skyaara/lyricfloat/releases).
 
+## 1.0.6 — 21 December 2026
+
+- **The welcome shows on first launch again.** Since 1.0.4, placing the lyrics window as the app started made a brand-new user look like an earlier one, so the welcome was skipped and the lyrics came up instead. The welcome now opens for anyone launching LyricFloat for the first time.
+
 ## 1.0.5 — 21 December 2026
 
 ### Move through the song
