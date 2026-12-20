@@ -77,8 +77,9 @@ import Testing
     static let other = TrackInfo(id: "spotify:track:b", name: "B", artist: "X", album: "Y", duration: 120, artworkURL: "")
     static let synced = LyricsState.synced([LyricLine(index: 0, start: 0, end: nil, text: "hi", words: [])], wordSynced: false)
 
-    func model(lyrics: @escaping (TrackInfo) async -> LyricsState = { _ in PlayerModelTests.synced }) -> PlayerModel {
-        PlayerModel(defaults: defaults, lyricsLoader: lyrics, artworkLoader: { _ in nil })
+    func model(lyrics: @escaping (TrackInfo) async -> LyricsState = { _ in PlayerModelTests.synced },
+               seeker: @escaping (Double, @escaping @MainActor () -> Void) -> Void = { _, _ in }) -> PlayerModel {
+        PlayerModel(defaults: defaults, lyricsLoader: lyrics, artworkLoader: { _ in nil }, seeker: seeker)
     }
 
     func snap(_ state: PlaybackState, _ pos: Double, _ track: TrackInfo? = track, at: Date, withMeta: Bool = true) -> SpotifySnapshot {
@@ -109,6 +110,63 @@ import Testing
         m.apply(snap(.playing, 10, at: t0))
         #expect(abs(m.position(at: t0.addingTimeInterval(1.5)) - 11.5) < 1e-6)
         #expect(abs(m.remaining(at: t0) - 170) < 1e-6)
+    }
+
+    @Test func seekMovesClockAtOnceAndAsksSpotify() {
+        var asked: [Double] = []
+        let m = model(seeker: { t, _ in asked.append(t) })
+        m.offset = 0.5                       // lyrics run half a second ahead of Spotify
+        let t0 = Date()
+        m.apply(snap(.paused, 10, at: t0))
+        m.seek(to: 60.5)
+        #expect(asked == [60])               // the nudge is taken off for Spotify
+        #expect(abs(m.position(at: Date()) - 60.5) < 1e-6)
+    }
+
+    @Test func seekToLineLandsJustBeforeItsFirstWord() {
+        var asked: [Double] = []
+        let m = model(seeker: { t, _ in asked.append(t) })
+        m.apply(snap(.paused, 10, at: Date()))
+        m.seek(toLine: LyricLine(index: 3, start: 42, end: nil, text: "x", words: []))
+        #expect(asked.count == 1 && abs(asked[0] - (42 - PlayerModel.seekLead)) < 1e-9)
+    }
+
+    @Test func seekIsClampedToTheSong() {
+        var asked: [Double] = []
+        let m = model(seeker: { t, _ in asked.append(t) })
+        m.apply(snap(.paused, 10, at: Date()))
+        m.seek(to: -5)
+        m.seek(to: 9999)
+        #expect(asked.first == 0)
+        #expect(asked.last == Self.track.duration - 0.5)
+    }
+
+    @Test func pollFromBeforeSeekDoesNotSnapBack() {
+        let m = model()
+        m.apply(snap(.paused, 10, at: Date()))
+        m.seek(to: 90)
+        m.apply(snap(.paused, 10, at: Date()))    // sampled before Spotify moved
+        #expect(abs(m.position(at: Date()) - 90) < 1e-6)
+        m.apply(snap(.paused, 92, at: Date()))    // Spotify got there (and moved on)
+        #expect(abs(m.position(at: Date()) - 92) < 1e-6)
+    }
+
+    @Test func pollFromBeforeSeekDoesNotSnapBackWhilePlaying() {
+        let m = model()
+        let t0 = Date()
+        m.apply(snap(.playing, 10, at: t0))
+        m.seek(to: 90)
+        m.apply(snap(.playing, 10.2, at: Date()))   // sampled before Spotify moved
+        #expect(abs(m.position(at: Date()) - 90) < 0.5)
+        m.apply(snap(.playing, 92, at: Date()))     // Spotify got there (and moved on)
+        #expect(abs(m.position(at: Date()) - 92) < 0.1)
+    }
+
+    @Test func seekDoesNothingWithoutASong() {
+        var asked: [Double] = []
+        let m = model(seeker: { t, _ in asked.append(t) })
+        m.seek(to: 30)
+        #expect(asked.isEmpty)
     }
 
     @Test func pauseFreezesPosition() {

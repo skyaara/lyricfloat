@@ -260,6 +260,9 @@ struct FloaterView: View {
                     CardLayout(model: model, size: geo.size)
                 }
 
+                // Under the hover controls, so they stay on top where the two meet.
+                SeekBar(model: model, inset: max(m.outer * 0.7, 14))
+
                 HoverControls(model: model, layout: layout)
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -805,8 +808,11 @@ private struct CardLyrics: View {
             }
             CardLine(text: row.text, lineIndex: row.index, lines: lines, model: model, font: font,
                      opacity: opacity, fills: fills, lineLimit: row.kind == .current ? 3 : 2)
+                .modifier(SeekOnClick(line: lines.indices.contains(row.index) ? lines[row.index] : nil, model: model))
                 .accessibilityElement()
                 .accessibilityLabel(row.text)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Plays from this line")
         }
     }
 
@@ -874,6 +880,104 @@ private struct CardLine: View {
         return LinearGradient(stops: [.init(color: sung, location: 0), .init(color: sung, location: a),
                                       .init(color: unsung, location: b), .init(color: unsung, location: 1)],
                               startPoint: .leading, endPoint: .trailing)
+    }
+}
+
+// MARK: - Seeking
+
+/// Click a lyric line to play from it. The line brightens under the pointer so it reads as clickable.
+private struct SeekOnClick: ViewModifier {
+    let line: LyricLine?
+    @ObservedObject var model: PlayerModel
+    @State private var hover = false
+    @Environment(\.ui) private var s
+
+    func body(content: Content) -> some View {
+        if let line {
+            content
+                .brightness(hover ? 0.25 : 0)
+                .padding(.horizontal, 6 * s)
+                .padding(.vertical, 2 * s)
+                .background(RoundedRectangle(cornerRadius: 6 * s, style: .continuous)
+                    .fill(.white.opacity(hover ? 0.08 : 0)))
+                .padding(.horizontal, -6 * s)
+                .padding(.vertical, -2 * s)
+                .contentShape(Rectangle())
+                .onTapGesture { model.seek(toLine: line) }
+                .onHover { hover = $0 }
+                .pointerStyle(.link)
+                .onDisappear { hover = false }
+                .animation(.easeOut(duration: 0.15), value: hover)
+        } else {
+            content
+        }
+    }
+}
+
+/// A thin timeline along the bottom of the floater, shown on hover. Click or drag to move
+/// through the song; the time under the pointer shows while dragging.
+private struct SeekBar: View {
+    @ObservedObject var model: PlayerModel
+    let inset: CGFloat
+    @Environment(\.ui) private var s
+    @State private var hover = false
+    @State private var dragging: Double?     // fraction while the pointer is down
+
+    var body: some View {
+        let duration = model.track?.duration ?? 0
+        let shown = model.hovering && duration > 0 && model.state != .notRunning && model.state != .stopped
+        GeometryReader { g in
+            let width = max(1, g.size.width - 2 * inset)
+            TimelineView(.animation(minimumInterval: 0.25, paused: !(shown || dragging != nil))) { ctx in
+                let played = duration > 0 ? (model.position(at: ctx.date) - model.offset) / duration : 0
+                let p = (dragging ?? played).clamped
+                let thick: CGFloat = hover || dragging != nil ? 5 : 3
+                ZStack(alignment: .bottomLeading) {
+                    if let d = dragging {
+                        Text(clock(d * duration))
+                            .font(.helvetica(11, .medium).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.45), in: Capsule())
+                            .fixedSize()
+                            .offset(x: min(max(0, width * d - 18), width - 36), y: -thick - 6)
+                    }
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.18))
+                        Capsule().fill(.white.opacity(0.9))
+                            .frame(width: max(thick, width * p))
+                    }
+                    .frame(width: width, height: thick)
+                    .padding(.bottom, 5)
+                }
+                .frame(width: width, height: 22, alignment: .bottomLeading)
+                .contentShape(Rectangle().path(in: CGRect(x: 0, y: 10, width: width, height: 12)))
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in dragging = (v.location.x / width).clamped }
+                        .onEnded { v in
+                            let f = (v.location.x / width).clamped
+                            dragging = nil
+                            model.seek(to: f * duration + model.offset)
+                        }
+                )
+                .onHover { hover = $0 }
+                .animation(.easeOut(duration: 0.15), value: thick)
+                .padding(.leading, inset)
+            }
+            .frame(maxHeight: .infinity, alignment: .bottom)
+        }
+        .opacity(shown || dragging != nil ? 1 : 0)
+        .allowsHitTesting(shown)
+        .animation(.smooth(duration: 0.3), value: shown)
+        .accessibilityElement()
+        .accessibilityLabel("Song position")
+        .accessibilityValue(clock(model.position(at: Date()) - model.offset))
+        .accessibilityAdjustableAction { dir in
+            let now = model.position(at: Date())
+            model.seek(to: now + (dir == .increment ? 10 : -10))
+        }
     }
 }
 

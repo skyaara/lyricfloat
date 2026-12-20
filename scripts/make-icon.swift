@@ -2,35 +2,47 @@
 // Usage: swift scripts/make-icon.swift
 import AppKit
 
-// A copy of MicMark.draw in Sources/LyricFloat/MicMark.swift: the mark in a 24×24 box, y down.
-func drawMic(_ ctx: CGContext, color: CGColor, cableAlpha: CGFloat, cableWidth: CGFloat) {
-    let cable = CGMutablePath()
-    cable.move(to: CGPoint(x: 4.85, y: 20.1))
-    cable.addCurve(to: CGPoint(x: 11.2, y: 21.8), control1: CGPoint(x: 5.2, y: 22.7), control2: CGPoint(x: 8.6, y: 23.4))
-    cable.addCurve(to: CGPoint(x: 17.6, y: 21.7), control1: CGPoint(x: 13.4, y: 20.4), control2: CGPoint(x: 15.6, y: 20.3))
+// A copy of BubbleMark.drawOnIconGrid in Sources/LyricFloat/BubbleMark.swift: a speech bubble with a
+// note cut out, on the 1024-unit icon grid, y down.
+func drawMark(_ ctx: CGContext, color: CGColor) {
     ctx.saveGState()
-    ctx.setStrokeColor(color.copy(alpha: color.alpha * cableAlpha) ?? color)
-    ctx.setLineWidth(cableWidth)
-    ctx.setLineCap(.round)
-    ctx.addPath(cable)
-    ctx.strokePath()
-    ctx.restoreGState()
-    ctx.saveGState()
-    let clip = CGMutablePath()
-    clip.addRect(CGRect(x: -50, y: -50, width: 124, height: 124))
-    clip.addLines(between: [CGPoint(x: -10, y: -11.21), CGPoint(x: 40, y: 38.79), CGPoint(x: 40, y: 36.81), CGPoint(x: -10, y: -13.19)])
-    clip.closeSubpath()
-    ctx.addPath(clip)
-    ctx.clip(using: .evenOdd)
-    ctx.setFillColor(color)
     ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-    ctx.fillEllipse(in: CGRect(x: 10, y: 3, width: 11, height: 11))
-    let handle = CGMutablePath()
-    handle.addLines(between: [CGPoint(x: 10.83, y: 10.2), CGPoint(x: 4.04, y: 18.26), CGPoint(x: 5.74, y: 19.96), CGPoint(x: 13.8, y: 13.17)])
-    handle.closeSubpath()
-    ctx.addPath(handle)
+    ctx.setFillColor(color)
+    ctx.addPath(CGPath(roundedRect: CGRect(x: 222, y: 250, width: 580, height: 440),
+                       cornerWidth: 150, cornerHeight: 150, transform: nil))
+    ctx.fillPath()   // filled apart from the tail, so where they overlap stays filled
+    let tail = CGMutablePath()
+    tail.addLines(between: [CGPoint(x: 318, y: 640), CGPoint(x: 282, y: 806), CGPoint(x: 470, y: 676)])
+    tail.closeSubpath()
+    ctx.addPath(tail)
     ctx.fillPath()
-    ctx.fillEllipse(in: CGRect(x: 4.89 - 1.2, y: 19.11 - 1.2, width: 2.4, height: 2.4))
+
+    // The note, a slanted quaver, centred in the bubble.
+    ctx.setBlendMode(.destinationOut)
+    // Centred by its outline: slanting moves the note's box, so it sits at (520, 459), not the bubble's (512, 470).
+    ctx.translateBy(x: 520, y: 459)
+    ctx.scaleBy(x: 0.56, y: 0.56)
+    // Slanted 16° like italic, to match the script wordmark (same as skewX(-16) in the website's logo.svg).
+    ctx.concatenate(CGAffineTransform(a: 1, b: 0, c: tan(-16 * .pi / 180), d: 1, tx: 0, ty: 0))
+    ctx.translateBy(x: -513, y: -489)
+    ctx.saveGState()
+    ctx.translateBy(x: 440, y: 640)
+    ctx.rotate(by: -24 * .pi / 180)
+    ctx.fillEllipse(in: CGRect(x: -118, y: -88, width: 236, height: 176))
+    ctx.restoreGState()
+    let stem = CGMutablePath()
+    stem.move(to: CGPoint(x: 510, y: 262))
+    stem.addQuadCurve(to: CGPoint(x: 522, y: 250), control: CGPoint(x: 510, y: 250))
+    stem.addLine(to: CGPoint(x: 548, y: 250))
+    stem.addQuadCurve(to: CGPoint(x: 560, y: 262), control: CGPoint(x: 558, y: 250))
+    stem.addCurve(to: CGPoint(x: 712, y: 486), control1: CGPoint(x: 568, y: 336), control2: CGPoint(x: 704, y: 368))
+    stem.addCurve(to: CGPoint(x: 664, y: 616), control1: CGPoint(x: 716, y: 544), control2: CGPoint(x: 694, y: 588))
+    stem.addCurve(to: CGPoint(x: 560, y: 444), control1: CGPoint(x: 678, y: 548), control2: CGPoint(x: 650, y: 470))
+    stem.addLine(to: CGPoint(x: 560, y: 630))
+    stem.addLine(to: CGPoint(x: 510, y: 630))
+    stem.closeSubpath()
+    ctx.addPath(stem)
+    ctx.fillPath()
     ctx.endTransparencyLayer()
     ctx.restoreGState()
 }
@@ -56,20 +68,19 @@ func draw(_ px: Int) -> Data {
 
     ctx.saveGState()
     path.addClip()
-    // A warm tile, marigold to rose to plum, the colours of the demo cover and the website's favicon.
+    // A graphite tile, lighter at the top, with a soft sheen across the upper half.
     let tile = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: [
-        CGColor(srgbRed: 0.957, green: 0.694, blue: 0.290, alpha: 1),
-        CGColor(srgbRed: 0.878, green: 0.278, blue: 0.373, alpha: 1),
-        CGColor(srgbRed: 0.478, green: 0.141, blue: 0.400, alpha: 1)] as CFArray, locations: [0, 0.5, 1])!
-    ctx.drawLinearGradient(tile, start: CGPoint(x: body.minX, y: body.maxY), end: CGPoint(x: body.maxX, y: body.minY), options: [])
-    // The mark in white, placed as on the favicon (a 32-unit tile, the mic at 4.4, 3.6 and 1.02×).
-    let k = body.width / 32
-    ctx.translateBy(x: body.minX, y: body.maxY)
-    ctx.scaleBy(x: k, y: -k)
-    ctx.translateBy(x: 4.4, y: 3.6)
-    ctx.scaleBy(x: 1.02, y: 1.02)
-    ctx.setShadow(offset: CGSize(width: 0, height: 0.35), blur: 1.1, color: CGColor(gray: 0, alpha: 0.18))
-    drawMic(ctx, color: CGColor(gray: 1, alpha: 1), cableAlpha: 0.7, cableWidth: 1.1)
+        CGColor(srgbRed: 0.235, green: 0.235, blue: 0.259, alpha: 1),
+        CGColor(srgbRed: 0.051, green: 0.051, blue: 0.063, alpha: 1)] as CFArray, locations: [0, 1])!
+    ctx.drawLinearGradient(tile, start: CGPoint(x: 0, y: body.maxY), end: CGPoint(x: 0, y: body.minY), options: [])
+    let sheen = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: [
+        CGColor(gray: 1, alpha: 0.10), CGColor(gray: 1, alpha: 0)] as CFArray, locations: [0, 1])!
+    ctx.drawLinearGradient(sheen, start: CGPoint(x: 0, y: body.maxY), end: CGPoint(x: 0, y: body.midY), options: [])
+    // The mark in white, on the icon grid (y down), with a soft shadow beneath; the note shows the tile.
+    ctx.translateBy(x: 0, y: CGFloat(px))
+    ctx.scaleBy(x: s, y: -s)
+    ctx.setShadow(offset: CGSize(width: 0, height: -14 * s), blur: 30 * s, color: CGColor(gray: 0, alpha: 0.45))
+    drawMark(ctx, color: CGColor(gray: 1, alpha: 1))
     ctx.restoreGState()
 
     NSGraphicsContext.restoreGraphicsState()

@@ -11,3 +11,5 @@ xcuserdata/
 scripts/demo/
 
 .DS_Store
+# ...except the saved layout of the disk image window, which release.sh needs
+!scripts/dmg/template/.DS_Store

@@ -110,11 +110,15 @@ final class PlayerModel: ObservableObject {
     private let defaults: UserDefaults
     private let lyricsLoader: (TrackInfo) async -> LyricsState
     private let artworkLoader: (String) async -> ArtworkBundle?
+    /// Moves Spotify to a position (seconds); swapped out in tests.
+    private let seeker: (Double, @escaping @MainActor () -> Void) -> Void
 
     init(defaults: UserDefaults = .standard,
          lyricsLoader: @escaping (TrackInfo) async -> LyricsState = { await LyricsService.shared.lyrics(for: $0) },
-         artworkLoader: @escaping (String) async -> ArtworkBundle? = { await Artwork.load($0) }) {
+         artworkLoader: @escaping (String) async -> ArtworkBundle? = { await Artwork.load($0) },
+         seeker: @escaping (Double, @escaping @MainActor () -> Void) -> Void = { Spotify.shared.seek(to: $0, $1) }) {
         self.defaults = defaults
+        self.seeker = seeker
         self.lyricsLoader = lyricsLoader
         self.artworkLoader = artworkLoader
         let savedOffset = defaults.double(forKey: "syncOffset")
@@ -258,6 +262,45 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    /// How far before a line's first word a click on that line lands, so the word isn't clipped.
+    static let seekLead = 0.15
+
+    /// Where a seek went, and until when polls that disagree with it are taken as sampled before
+    /// Spotify got there (they would otherwise snap the lyrics back for a moment).
+    private var seekTarget: Double?
+    private var seekFrom = 0.0
+    private var seekGuardUntil = Date.distantPast
+    /// Counts seeks. Seeks and polls run on Spotify's one queue, so a poll sent before the latest
+    /// seek sampled Spotify before it moved: only its play/pause state is used.
+    private var seekGeneration = 0
+
+    /// Jumps to `lyricTime` on the lyrics' clock (the sync nudge is taken off for Spotify).
+    func seek(to lyricTime: Double) {
+        guard state != .notRunning, let duration = track?.duration, duration > 0 else { return }
+        let raw = min(max(0, lyricTime - offset), max(0, duration - 0.5))
+        seekFrom = rawPosition(at: Date())
+        // Move our own clock at once so the lyrics follow the click without waiting for Spotify.
+        anchorPosition = raw
+        anchorDate = Date()
+        slew = 0
+        seekTarget = raw
+        seekGeneration &+= 1
+        seekGuardUntil = Date().addingTimeInterval(1.5)
+        clockChanged()
+        lyricStep &+= 1
+        let done: @MainActor () -> Void = { [weak self] in self?.pollNow() }
+        if let demo = DemoPlayer.shared {
+            demo.seek(to: raw)
+            return done()
+        }
+        seeker(raw, done)
+    }
+
+    /// Jumps to just before the line's first word.
+    func seek(toLine line: LyricLine) {
+        seek(to: max(0, line.start - Self.seekLead))
+    }
+
     private var polling = false
     private var pollAgain = false
     private var pollStarted = Date.distantPast
@@ -303,12 +346,17 @@ final class PlayerModel: ObservableObject {
         }
         polling = true
         pollStarted = Date()
+        let generation = seekGeneration
         Spotify.shared.poll(knownID: track?.id) { [weak self] snap in
             guard let self else { return }
             self.lastPollDone = Date()
             self.lastPollMs = Date().timeIntervalSince(self.pollStarted) * 1000
             self.polling = false
-            self.apply(snap)
+            if generation == self.seekGeneration {
+                self.apply(snap)
+            } else if !snap.failed, snap.trackID == self.track?.id, snap.state != self.state {
+                withAnimation(.easeInOut(duration: 0.35)) { self.state = snap.state }
+            }
             if self.pollAgain {
                 self.pollAgain = false
                 self.poll()
@@ -327,6 +375,17 @@ final class PlayerModel: ObservableObject {
         }
 
         let at = snap.sampledAt
+        if let target = seekTarget {
+            // Stale if it's nearer where playback was than where it went (both move on while playing).
+            let moved = snap.state == .playing ? max(0, at.timeIntervalSince(anchorDate)) : 0
+            if at < seekGuardUntil, snap.trackID == track?.id,
+               abs(snap.position - (seekFrom + moved)) < abs(snap.position - (target + moved)) {
+                // Sampled before Spotify reached the new spot: keep our clock, take only the state.
+                if snap.state != state { withAnimation(.easeInOut(duration: 0.35)) { state = snap.state } }
+                return
+            }
+            seekTarget = nil
+        }
         let predicted = rawPosition(at: at)
         let error = snap.position - predicted
         var retimed = false

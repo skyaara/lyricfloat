@@ -438,6 +438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         host.autoresizingMask = [.width, .height]
         host.onHover = { [weak self] inside in
             guard let self, !self.clickThrough else { return }
+            // Dev aid for screenshots: LYRICFLOAT_FORCE_HOVER=1 keeps the hover look on.
+            if ProcessInfo.processInfo.environment["LYRICFLOAT_FORCE_HOVER"] == "1" { return }
             self.model.hovering = inside
         }
         host.contextMenuProvider = { [weak self] in
@@ -527,7 +529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = MicMark.menuBarImage()
+        statusItem.button?.image = BubbleMark.menuBarImage()
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
@@ -543,56 +545,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             menu.addItem(.separator())
         }
 
+        // Top level: what you reach for while listening. Settings you set once live in three
+        // submenus, each one level deep with its choices listed under section headings.
         let showItem = item(shown ? "Hide Lyrics" : "Show Lyrics", #selector(toggleVisible))
         showItem.keyEquivalent = "l"
         showItem.keyEquivalentModifierMask = [.command, .option]
         menu.addItem(showItem)
-        menu.addItem(item("Click-Through", #selector(toggleClickThrough), on: clickThrough))
-        menu.addItem(item("Karaoke Sweep", #selector(toggleKaraoke), on: model.karaoke))
-        menu.addItem(item("Beat Visualizer", #selector(toggleBeats), on: model.beats))
+        let through = item("Click-Through", #selector(toggleClickThrough), on: clickThrough)
+        through.toolTip = "Clicks pass through the lyrics to the window behind them."
+        menu.addItem(through)
+        menu.addItem(.separator())
 
-        let textMenu = NSMenu()
-        for size in TextSize.allCases {
-            let i = item(size.title, #selector(pickTextSize(_:)), on: model.textSize == size)
-            i.representedObject = size.rawValue
-            textMenu.addItem(i)
-        }
-        let textItem = NSMenuItem(title: "Text Size", action: nil, keyEquivalent: "")
-        textItem.submenu = textMenu
-        menu.addItem(textItem)
-
-        let resizeMenu = NSMenu()
-        for mode in ResizeMode.allCases {
-            let i = item(mode.title, #selector(pickResizeMode(_:)), on: panel.resizeMode == mode)
-            i.representedObject = mode.rawValue
-            resizeMenu.addItem(i)
-        }
-        let resizeItem = NSMenuItem(title: "Resize", action: nil, keyEquivalent: "")
-        resizeItem.submenu = resizeMenu
-        menu.addItem(resizeItem)
-
-        let styleMenu = NSMenu()
+        let look = NSMenu()
+        look.addItem(.sectionHeader(title: "Style"))
         for style in FloaterStyle.allCases {
             let i = item(style.title, #selector(pickStyle(_:)), on: model.style == style)
             i.representedObject = style.rawValue
-            styleMenu.addItem(i)
+            look.addItem(i)
         }
-        let styleItem = NSMenuItem(title: "Style", action: nil, keyEquivalent: "")
-        styleItem.submenu = styleMenu
-        menu.addItem(styleItem)
+        look.addItem(.separator())
+        look.addItem(.sectionHeader(title: "Text Size"))
+        for size in TextSize.allCases {
+            let i = item(size.title, #selector(pickTextSize(_:)), on: model.textSize == size)
+            i.representedObject = size.rawValue
+            look.addItem(i)
+        }
+        look.addItem(.separator())
+        look.addItem(item("Karaoke Sweep", #selector(toggleKaraoke), on: model.karaoke))
+        look.addItem(item("Beat Visualizer", #selector(toggleBeats), on: model.beats))
+        menu.addItem(submenu("Appearance", look))
 
-        let syncMenu = NSMenu()
-        syncMenu.addItem(item("Show Lyrics Earlier (+0.25s)", #selector(nudgeEarlier)))
-        syncMenu.addItem(item("Show Lyrics Later (−0.25s)", #selector(nudgeLater)))
-        syncMenu.addItem(.separator())
-        syncMenu.addItem(item(String(format: "Reset (now %+.2fs)", model.offset), #selector(resetOffset)))
-        let syncItem = NSMenuItem(title: "Sync Offset", action: nil, keyEquivalent: "")
-        syncItem.submenu = syncMenu
-        menu.addItem(syncItem)
+        let window = NSMenu()
+        window.addItem(item("Move to Bottom Center", #selector(resetPosition)))
+        window.addItem(item("Reset Size", #selector(resetSize)))
+        window.addItem(.separator())
+        window.addItem(.sectionHeader(title: "Resize"))
+        for mode in ResizeMode.allCases {
+            let i = item(mode.title, #selector(pickResizeMode(_:)), on: panel.resizeMode == mode)
+            i.representedObject = mode.rawValue
+            window.addItem(i)
+        }
+        menu.addItem(submenu("Window", window))
 
-        menu.addItem(item("Move to Bottom Center", #selector(resetPosition)))
-        menu.addItem(item("Reset Size", #selector(resetSize)))
+        let timing = NSMenu()
+        timing.autoenablesItems = false   // so Reset can be greyed out when there is nothing to reset
+        timing.addItem(item("Show Lyrics Earlier (+0.25s)", #selector(nudgeEarlier)))
+        timing.addItem(item("Show Lyrics Later (−0.25s)", #selector(nudgeLater)))
+        timing.addItem(.separator())
+        let reset = item("Reset", #selector(resetOffset))
+        reset.isEnabled = model.offset != 0
+        timing.addItem(reset)
+        // The nudge shows in the title, so a song that's off is easy to spot without opening it.
+        menu.addItem(submenu(model.offset == 0 ? "Lyrics Timing" : String(format: "Lyrics Timing (%+.2fs)", model.offset), timing))
         menu.addItem(.separator())
+
         if model.needsPermission {
             menu.addItem(item("Open Automation Settings…", #selector(openAutomationSettings)))
         }
@@ -605,6 +611,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         version.isEnabled = false
         menu.addItem(version)
         menu.addItem(item("Quit LyricFloat", #selector(quit), key: "q"))
+    }
+
+    private func submenu(_ title: String, _ menu: NSMenu) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        i.submenu = menu
+        return i
     }
 
     private func item(_ title: String, _ action: Selector, on: Bool = false, key: String = "") -> NSMenuItem {

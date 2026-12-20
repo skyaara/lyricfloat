@@ -42,5 +42,9 @@ jobs:
           echo "Architectures: $archs"
           [[ "$archs" == *arm64* && "$archs" == *x86_64* ]]
 
+      # The release's disk image, from the same script and template.
+      - name: Build the disk image
+        run: scripts/dmg/make-dmg.sh build/LyricFloat.app "$RUNNER_TEMP/LyricFloat.dmg"
+
       - name: Check the shell scripts parse
-        run: for f in build.sh release.sh; do bash -n "$f"; done
+        run: for f in build.sh release.sh scripts/dmg/*.sh; do bash -n "$f"; done

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<!-- The DMG window's background, 640x420 points. Render with make-background.sh; the icons are placed
+     over it by the layout in template/.DS_Store: LyricFloat at (180, 220), Applications at (460, 220). -->
+<html><head><meta charset="utf-8"><style>
+@font-face{font-family:Manrope;font-weight:400 800;src:url(manrope-latin.woff2) format('woff2')}
+html,body{margin:0;width:640px;height:420px;overflow:hidden}
+body{font-family:Manrope,-apple-system,sans-serif;color:#0e0e12;-webkit-font-smoothing:antialiased;
+  background:radial-gradient(70% 60% at 50% 0%,#fff 0%,rgba(255,255,255,0) 70%),linear-gradient(#fbfbfd,#eeedf2)}
+h1{position:absolute;top:44px;left:0;right:0;margin:0;text-align:center;font-weight:400;font-size:24px;letter-spacing:-.025em}
+p{position:absolute;left:0;right:0;margin:0;text-align:center;font-size:13px;color:#6a6a73}
+.sub{top:80px}
+.foot{bottom:26px;color:#8a8a93;font-size:12px}
+/* soft wells under the two icons */
+.well{position:absolute;top:150px;width:170px;height:170px;border-radius:40px;
+  background:radial-gradient(closest-side,rgba(255,255,255,.95),rgba(255,255,255,0));}
+.well.a{left:95px}.well.b{left:375px}
+/* the arrow between them */
+svg{position:absolute;left:262px;top:196px;width:116px;height:48px}
+</style></head><body>
+<h1>Drag LyricFloat into Applications</h1>
+<p class="sub">Then open it from your Applications folder.</p>
+<div class="well a"></div><div class="well b"></div>
+<svg viewBox="0 0 116 48" fill="none" stroke="#0e0e12" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 24h92" stroke-width="2.2" stroke-dasharray="1 9" opacity=".45"/>
+  <path d="M92 13l12 11-12 11" stroke-width="2.4" opacity=".7"/>
+</svg>
+<p class="foot">Free and open source · Zero analytics</p>
+</body></html>

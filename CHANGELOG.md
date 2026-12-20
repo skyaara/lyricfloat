@@ -2,6 +2,21 @@
 
 What changed in each release of LyricFloat. Downloads are on the [releases page](https://github.com/skyaara/lyricfloat/releases).
 
+## 1.0.5 — 21 December 2026
+
+### Move through the song
+- **A timeline along the bottom of the window** shows on hover. Click or drag it to go anywhere in the song; the time under the pointer shows while you drag.
+- **Click a line in the card** to jump to just before it's sung.
+- Spotify and the lyrics move together, and the lyrics don't jump back while Spotify catches up.
+
+### A clearer menu
+- **What you reach for while listening stays at the top:** Show Lyrics and Click-Through.
+- **Everything you set once now sits in three menus.** Appearance holds the style, text size, karaoke sweep and beat bars. Window holds the position, size and resize options. Lyrics Timing shows any nudge in its title, so a song that's off is easy to spot.
+
+### A new look
+- **A new icon:** a speech bubble with a music note, in the Dock, Finder and the menu bar.
+- **The disk image shows what to do:** it opens on a window with LyricFloat, an arrow and your Applications folder.
+
 ## 1.0.4 — 9 December 2026
 
 ### A welcome on first launch

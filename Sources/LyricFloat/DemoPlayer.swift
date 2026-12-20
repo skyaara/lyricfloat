@@ -143,7 +143,7 @@ final class DemoPlayer {
     func next() { seek(to: 0) }
     func previous() { seek(to: position - 10) }
 
-    private func seek(to seconds: Double) {
+    func seek(to seconds: Double) {
         let t = min(max(0, seconds), track.duration)
         if playing { play(from: t) } else { pausedAt = t }
     }

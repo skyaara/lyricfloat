@@ -40,10 +40,9 @@ if [ ${#NOTARY[@]} -gt 0 ]; then
   xcrun stapler staple "$APP"
 fi
 
-mkdir "$WORK/stage" "$WORK/mnt"
-cp -R "$APP" "$WORK/stage/"
-ln -s /Applications "$WORK/stage/Applications"
-hdiutil create -volname "LyricFloat $NAME" -srcfolder "$WORK/stage" -ov -format UDZO "$DMG" >/dev/null
+mkdir "$WORK/mnt"
+# The laid-out install window: drag LyricFloat onto Applications (scripts/dmg).
+scripts/dmg/make-dmg.sh "$APP" "$DMG"
 codesign --force --timestamp --sign "$SIGN_ID" "$DMG"
 
 if [ ${#NOTARY[@]} -gt 0 ]; then

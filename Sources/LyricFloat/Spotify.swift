@@ -151,6 +151,11 @@ final class Spotify: @unchecked Sendable {
     func playPause(_ done: @escaping @MainActor () -> Void) { run("playpause", done) }
     func next(_ done: @escaping @MainActor () -> Void) { run("next track", done) }
     func previous(_ done: @escaping @MainActor () -> Void) { run("previous track", done) }
+    /// Moves playback to `seconds` into the current track.
+    func seek(to seconds: Double, _ done: @escaping @MainActor () -> Void) {
+        let t = seconds.isFinite ? max(0, seconds) : 0
+        run("set player position to \(String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), t))", done)
+    }
 
     private func run(_ command: String, _ done: @escaping @MainActor () -> Void) {
         guard Self.isRunning else { Task { @MainActor in done() }; return }
