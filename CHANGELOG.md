@@ -2,6 +2,14 @@
 
 What changed in each release of LyricFloat. Downloads are on the [releases page](https://github.com/skyaara/lyricfloat/releases).
 
+## 1.0.7 — 21 December 2026
+
+### A fuller welcome
+- **Find it in the menu bar:** a new page shows where LyricFloat lives, at the top right of the screen rather than in the Dock, with its menu open.
+- **Hide it, or make it small:** a new page shows the × button and ⌥⌘L for tucking the lyrics away and bringing them back, and that a corner drags it down to a one-line strip.
+- **Skip Setup** on every page closes the welcome and shows the lyrics straight away. Welcome Guide… in the menu-bar menu still opens it again.
+- The first page no longer says how long setup takes.
+
 ## 1.0.6 — 21 December 2026
 
 - **The welcome shows on first launch again.** Since 1.0.4, placing the lyrics window as the app started made a brand-new user look like an earlier one, so the welcome was skipped and the lyrics came up instead. The welcome now opens for anyone launching LyricFloat for the first time.

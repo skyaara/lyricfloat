@@ -34,10 +34,10 @@ enum SpotifyAccess: Equatable {
     }
 }
 
-/// The first-launch welcome: four short steps that connect Spotify, then hand over to the floater.
+/// The first-launch welcome: six short steps (any of which can be skipped) that connect Spotify, then hand over to the floater.
 @MainActor
 final class OnboardingModel: ObservableObject {
-    enum Step: Int, CaseIterable { case welcome, spotify, beats, done }
+    enum Step: Int, CaseIterable { case welcome, spotify, menuBar, hide, beats, done }
 
     @Published var step: Step = .welcome
     @Published var access: SpotifyAccess = .unknown
@@ -49,8 +49,8 @@ final class OnboardingModel: ObservableObject {
 
     init(player: PlayerModel) {
         self.player = player
-        // Dev aid for screenshots: LYRICFLOAT_ONBOARDING_STEP=spotify|beats|done opens on that step.
-        let names: [String: Step] = ["welcome": .welcome, "spotify": .spotify, "beats": .beats, "done": .done]
+        // Dev aid for screenshots: LYRICFLOAT_ONBOARDING_STEP=spotify|menubar|hide|beats|done opens on that step.
+        let names: [String: Step] = ["welcome": .welcome, "spotify": .spotify, "menubar": .menuBar, "hide": .hide, "beats": .beats, "done": .done]
         if let s = ProcessInfo.processInfo.environment["LYRICFLOAT_ONBOARDING_STEP"].flatMap({ names[$0] }) { step = s }
     }
 
@@ -148,6 +148,8 @@ struct OnboardingView: View {
                     switch model.step {
                     case .welcome: WelcomeStep(model: model).transition(stepTransition)
                     case .spotify: SpotifyStep(model: model).transition(stepTransition)
+                    case .menuBar: MenuBarStep(model: model).transition(stepTransition)
+                    case .hide: HideStep(model: model).transition(stepTransition)
                     case .beats: BeatsStep(model: model).transition(stepTransition)
                     case .done: DoneStep(model: model).transition(stepTransition)
                     }
@@ -183,6 +185,7 @@ struct OnboardingView: View {
                 .foregroundStyle(Palette.soft)
                 .opacity(model.step == .welcome || model.step == .done ? 0 : 1)
                 .disabled(model.step == .welcome || model.step == .done)
+                .frame(width: 90, alignment: .leading)
             Spacer()
             HStack(spacing: 8) {
                 ForEach(OnboardingModel.Step.allCases, id: \.self) { s in
@@ -194,7 +197,14 @@ struct OnboardingView: View {
             .accessibilityElement()
             .accessibilityLabel("Step \(model.step.rawValue + 1) of \(OnboardingModel.Step.allCases.count)")
             Spacer()
-            Button("Back") {}.buttonStyle(.plain).hidden()   // balances the left button so the dots sit centred
+            // Skips the rest of the guide: the lyrics come up, and the guide stays in the menu.
+            Button("Skip Setup") { model.onFinish() }
+                .buttonStyle(.plain)
+                .foregroundStyle(Palette.soft)
+                .opacity(model.step == .done ? 0 : 1)
+                .disabled(model.step == .done)
+                .help("Open it again any time with Welcome Guide… in the menu bar menu.")
+                .frame(width: 90, alignment: .trailing)
         }
         .font(.system(size: 13))
         .padding(.horizontal, 28)
@@ -303,13 +313,8 @@ private struct WelcomeStep: View {
                 .opacity(shown ? 1 : 0)
             StepText(title: "Welcome to LyricFloat",
                      message: "Synced Spotify lyrics, word by word, in a small window that floats over everything.")
-            VStack(spacing: 8) {
-                PrimaryButton(title: "Get Started") { model.forward() }
-                Text("Takes about a minute.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Palette.dim)
-            }
-            .padding(.top, 4)
+            PrimaryButton(title: "Get Started") { model.forward() }
+                .padding(.top, 4)
         }
         .padding(.horizontal, 40)
         .onAppear { withAnimation(.spring(duration: 0.7, bounce: 0.25).delay(0.1)) { shown = true } }
@@ -348,6 +353,7 @@ private struct SpotifyStep: View {
                         .contentTransition(.symbolEffect(.replace))
                 }
                 .frame(width: 26, height: 26)
+                .accessibilityHidden(true)   // the title below says whether it's connected
             }
             spotifyIcon
         }
@@ -416,6 +422,190 @@ private struct SpotifyStep: View {
     }
 }
 
+private struct MenuBarStep: View {
+    @ObservedObject var model: OnboardingModel
+
+    var body: some View {
+        VStack(spacing: 24) {
+            MenuBarPicture()
+                .frame(width: 400, height: 150)
+            StepText(title: "Find it in the menu bar",
+                     message: "LyricFloat lives at the top right of your screen, not in the Dock. Click its icon to show or hide the lyrics and change how they look.")
+            PrimaryButton(title: "Continue") { model.forward() }
+                .padding(.top, 4)
+        }
+        .padding(.horizontal, 40)
+    }
+}
+
+/// The top of a screen: the menu bar with LyricFloat's icon picked out and its menu open below it.
+private struct MenuBarPicture: View {
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12, style: .continuous)
+                .fill(Color(white: 0.12))
+            // the menu bar
+            HStack(spacing: 12) {
+                Image(systemName: "apple.logo").font(.system(size: 11))
+                Text("Spotify").fontWeight(.semibold)
+                Text("File")
+                Text("Edit")
+                Spacer()
+                Image(systemName: "wifi")
+                Image(systemName: "battery.75percent")
+                Image(nsImage: BubbleMark.menuBarImage())
+                    .renderingMode(.template)
+                    .resizable()
+                    .frame(width: 15, height: 15)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.white.opacity(0.22), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .foregroundStyle(.white)
+                Text("9:41")
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(Palette.ink.opacity(0.85))
+            .padding(.horizontal, 12)
+            .frame(height: 24)
+            .background(.white.opacity(0.06))
+            // its menu, under the icon
+            VStack(alignment: .leading, spacing: 0) {
+                MenuRow(title: "Hide Lyrics", key: "⌥⌘L")
+                MenuRow(title: "Click-Through")
+                Divider().overlay(.white.opacity(0.1)).padding(.vertical, 3)
+                MenuRow(title: "Appearance", more: true)
+                MenuRow(title: "Window", more: true)
+                MenuRow(title: "Lyrics Timing", more: true)
+            }
+            .padding(5)
+            .frame(width: 168)
+            .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+            .offset(x: 224, y: 27)
+        }
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12, style: .continuous))
+        .overlay(alignment: .bottom) {
+            LinearGradient(colors: [.clear, Palette.ground], startPoint: .top, endPoint: .bottom).frame(height: 36)
+        }
+        .accessibilityElement()
+        .accessibilityLabel("The menu bar at the top of the screen, with LyricFloat’s icon and its menu open")
+    }
+
+    private struct MenuRow: View {
+        let title: String
+        var key: String? = nil
+        var more = false
+        var body: some View {
+            HStack {
+                Text(title)
+                Spacer()
+                if let key { Text(key).foregroundStyle(Palette.soft) }
+                if more { Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(Palette.soft) }
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(Palette.ink)
+            .padding(.horizontal, 8)
+            .frame(height: 20)
+        }
+    }
+}
+
+private struct HideStep: View {
+    @ObservedObject var model: OnboardingModel
+
+    var body: some View {
+        VStack(spacing: 24) {
+            HidePicture()
+                .frame(width: 440, height: 132)
+            StepText(title: "Hide it, or make it small",
+                     message: "Click × on the lyrics or press ⌥⌘L to tuck them away. Press ⌥⌘L again, or use the menu bar icon, to bring them back.",
+                     note: "Drag a corner to shrink it all the way down to a one-line strip.")
+            PrimaryButton(title: "Continue") { model.forward() }
+                .padding(.top, 4)
+        }
+        .padding(.horizontal, 40)
+    }
+}
+
+/// The lyrics bar with its controls showing and × picked out, the shortcut beside it, and the
+/// one-line strip it shrinks to.
+private struct HidePicture: View {
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 14) {
+                bar
+                KeyCap(text: "⌥⌘L")
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 10)).foregroundStyle(Palette.dim)
+                strip
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("The lyrics window with its close button picked out, the ⌥⌘L shortcut, and the one-line strip it can shrink to")
+    }
+
+    private var art: some View {
+        RoundedRectangle(cornerRadius: 5, style: .continuous)
+            .fill(LinearGradient(colors: [Color(red: 0.55, green: 0.2, blue: 0.45), Color(red: 0.18, green: 0.05, blue: 0.16)],
+                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+    }
+
+    private var bar: some View {
+        HStack(spacing: 10) {
+            art.frame(width: 34, height: 34)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("I will meet you again").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text("Meet You Again · PHILLBUCK").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
+            }
+            .lineLimit(1)
+            Spacer(minLength: 6)
+            HStack(spacing: 9) {
+                Image(systemName: "backward.fill")
+                Image(systemName: "pause.fill")
+                Image(systemName: "forward.fill")
+            }
+            .font(.system(size: 9))
+            .foregroundStyle(.white.opacity(0.8))
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(.white.opacity(0.22)))
+                .overlay(Circle().strokeBorder(Palette.ink.opacity(0.9), lineWidth: 1.5).padding(-4))
+        }
+        .padding(.leading, 9).padding(.trailing, 12)
+        .frame(width: 350, height: 52)
+        .background(Color(red: 0.2, green: 0.05, blue: 0.13), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
+    }
+
+    private var strip: some View {
+        Text("I will meet you again")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(width: 170, height: 26, alignment: .leading)
+            .background(Color(red: 0.2, green: 0.05, blue: 0.13), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+    }
+}
+
+private struct KeyCap: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Palette.ink)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+    }
+}
+
 private struct BeatsStep: View {
     @ObservedObject var model: OnboardingModel
 
@@ -467,14 +657,10 @@ private struct DoneStep: View {
             StepText(title: "You’re all set",
                      message: "Play something in Spotify and the lyrics show up right away.")
             VStack(spacing: 0) {
-                Tip(symbol: "menubar.rectangle", text: "It lives in the menu bar, not the Dock.")
-                Divider().overlay(Palette.ink.opacity(0.06))
-                Tip(symbol: "keyboard", text: "⌥⌘L shows or hides it from any app.")
-                Divider().overlay(Palette.ink.opacity(0.06))
-                Tip(symbol: "cursorarrow.click.2", text: "Right-click it for style, text size and sync.")
+                Tip(symbol: "cursorarrow.click.2", text: "Right-click the lyrics for their look, size and timing.")
                 Divider().overlay(Palette.ink.opacity(0.06))
                 HStack(spacing: 14) {
-                    Image(systemName: "power").frame(width: 22).foregroundStyle(Palette.soft)
+                    Image(systemName: "power").frame(width: 22).foregroundStyle(Palette.soft).accessibilityHidden(true)
                     Text("Open at Login").foregroundStyle(Palette.ink)
                     Spacer()
                     Toggle("", isOn: Binding(get: { model.openAtLogin }, set: { model.setOpenAtLogin($0) }))
@@ -498,7 +684,7 @@ private struct Tip: View {
     let text: String
     var body: some View {
         HStack(spacing: 14) {
-            Image(systemName: symbol).frame(width: 22).foregroundStyle(Palette.soft)
+            Image(systemName: symbol).frame(width: 22).foregroundStyle(Palette.soft).accessibilityHidden(true)
             Text(text).foregroundStyle(Palette.ink.opacity(0.9))
             Spacer(minLength: 0)
         }
